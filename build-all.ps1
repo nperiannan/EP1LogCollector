@@ -2,7 +2,7 @@
 # Usage: .\build-all.ps1 [-Version "2.8.1"]
 
 param(
-    [string]$Version = "2.8.1"
+    [string]$Version = "2.8.2"
 )
 
 $ErrorActionPreference = "Stop"
@@ -23,6 +23,11 @@ $buildDate = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
 
 # Build with ldflags
 $ldflags = "-X 'main.appVersion=$Version' -X 'main.buildNumber=$buildNum' -X 'main.buildDate=$buildDate'"
+
+# Embed publisher metadata + manifest into the Windows PE. An unsigned binary with
+# no version resource is a strong Defender ML heuristic signal (Wacatac/Bearfoos !ml).
+# The .syso filename is platform-suffixed, so non-Windows targets ignore it.
+& (Join-Path $PSScriptRoot "generate-winres.ps1") -Version $Version -BuildNumber $buildNum
 
 # Create release directory
 $releaseDir = "release"
@@ -69,7 +74,7 @@ foreach ($platform in $platforms) {
     if ($platform.Extra -ne "") { $buildLdflags = "$ldflags $($platform.Extra)" }
     
     try {
-        $output = & go build -ldflags $buildLdflags -o $outputPath . 2>&1
+        $output = & go build -trimpath -ldflags $buildLdflags -o $outputPath . 2>&1
         
         if ($LASTEXITCODE -eq 0) {
             $fileSize = (Get-Item $outputPath).Length / 1MB

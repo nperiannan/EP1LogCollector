@@ -41,6 +41,9 @@ desktop.ini
 vendor/
 *.sum
 
+# Generated Windows resource object (rebuilt by generate-winres.ps1)
+*.syso
+
 # Application specific
 *.tar.gz
 *.gz

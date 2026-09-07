@@ -8,7 +8,7 @@
 # ┌─────────────────────────────────────────────────────────────────────────┐
 # │  ESSENTIALS - Change these values                                       │
 # └─────────────────────────────────────────────────────────────────────────┘
-configVersion: "2.8.0"  # LogCollector release this config was written/tested against (see appVersion in logcollector.go). Informational only - not validated at runtime.
+configVersion: "2.8.2"  # LogCollector release this config was written/tested against (see appVersion in logcollector.go). Informational only - not validated at runtime.
 username: nperiannan  # Enter your corp username (e.g. "nperiannan") ( Mandatory )
 environment: dl2r1                              # Target environment (e.g. dl2r1, g2r1, ws3r1, etc.) ( Mandatory )
 env_login_id: "{username}@extremenetworks.com"  # XIQ login email — auto-resolves ownerID from accountdb (overrides static ownerID)
@@ -234,6 +234,47 @@ logCollection:
           - "XCP"
           - "NVO"
         maxResults: 3                  # Max matching issues shown per error message
+
+    # Device Trace Correlation - answer "why did THIS device serial fail?"
+    # Pure string/regex correlation over the collected logs. No AI, no network calls.
+    #
+    #   1. Read the device serials out of the collected Device_<timestamp>/*_diagnostics_*.txt
+    #      files (VOSS "Serial#: X" and EXOS "Serial Number  X" are both understood).
+    #   2. Any cluster log line that names one of those serials - or that device's UUID -
+    #      pins its trace.TraceID to that device.
+    #   3. Every error/fatal line sharing one of those trace IDs is that device's failure,
+    #      even when it was logged by a different service in a different pod.
+    #   4. Inside one trace the root cause is the highest-severity, earliest line: the
+    #      callee logs its failure first, the callers only wrap and re-log it.
+    #
+    # Rendered as report SECTION 0B. Omit this whole block to keep the defaults below.
+    deviceTraceCorrelation:
+      enabled: true                    # false = skip correlation; SECTION 0B is omitted
+
+      # Where the collected device logs live. Empty = auto-discover Device_* folders
+      # next to the archive / output directory (searches up to 4 levels up).
+      deviceDirs: []
+
+      # Explicit serials to correlate, in addition to whatever is discovered.
+      # Useful when device logs were not collected but you know the serial.
+      serials: []
+
+      # Log levels that count as a fault. Adding "warning" is usually too noisy:
+      # benign "no X config for device" warnings then become root causes.
+      problemLevels:
+        - "error"
+        - "fatal"
+        - "panic"
+        - "critical"
+
+      maxSignatures: 8                 # Max distinct root causes reported per device
+      maxTracesPerDevice: 5            # Max trace IDs listed under each root cause
+      maxChainLines: 12                # Max lines shown in the representative error chain
+      maxEvents: 100000                # Safety cap on fault lines retained in memory
+
+      # Regexes with capture group 1 = the value. Empty = use the built-in defaults.
+      serialPatterns: []               # e.g. '(?i)^\s*Serial\s*#\s*:\s*(\S+)\s*$'
+      traceIdPatterns: []              # e.g. '"TraceID"\s*:\s*"([^"]{8,})"'
   
 
   # ┌─── Temporal Workflows - Collect workflow execution data ─────────────┐

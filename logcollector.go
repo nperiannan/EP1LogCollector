@@ -40,7 +40,7 @@ import (
 
 // Build-time version information injected via -ldflags
 var (
-	appVersion  = "2.8.1"   // Semantic version (set via -ldflags)
+	appVersion  = "2.8.2"   // Semantic version (set via -ldflags)
 	buildNumber = "dev"     // Auto-incrementing build number (set via -ldflags)
 	buildDate   = "unknown" // Build timestamp (set via -ldflags)
 )
@@ -862,7 +862,8 @@ type Config struct {
 				Patterns []string `yaml:"patterns"` // Patterns belonging to this group
 				Severity string   `yaml:"severity"` // Severity for this group
 			} `yaml:"errorGroups"` // Semantic error grouping
-			TemporalAnalysis TemporalAnalysisConfig `yaml:"temporalAnalysis"` // Temporal activity output status validation
+			TemporalAnalysis       TemporalAnalysisConfig       `yaml:"temporalAnalysis"`       // Temporal activity output status validation
+			DeviceTraceCorrelation DeviceTraceCorrelationConfig `yaml:"deviceTraceCorrelation"` // Device serial -> trace ID -> root cause correlation
 		} `yaml:"logAnalysis"`
 		MessageFilter struct {
 			Enabled              bool `yaml:"enabled"`              // Enable/disable post-download message filtering
@@ -4729,6 +4730,10 @@ type flowHTMLBlock struct {
 	Input    string
 	Output   string
 	Detail   string
+	// A non-success status carried in this step's INPUT. The step itself still succeeded, so
+	// this is informational and never affects State or any pass/fail count.
+	InputStatusKey string
+	InputStatus    string
 	// Existing JIRA defects whose text matches Reason, so the reader knows not to file a
 	// duplicate. DefectsChecked distinguishes "looked, found none" from "lookup not run",
 	// DefectsExact a verified phrase hit from a weaker keyword guess, and DefectQuery records
@@ -5152,10 +5157,19 @@ type flowHTMLData struct {
 	PrimaryFailure      string
 	PrimaryFailureCount int
 	Workflows           []flowHTMLWorkflow
+
+	// "DEVICE ROOT CAUSE" tab: serial -> trace ID -> error correlation.
+	DeviceEnabled    bool
+	DeviceNote       string
+	DeviceCount      int
+	DeviceFaultCount int
+	RootCauseCount   int
+	Devices          []deviceHTMLDevice
 }
 
 // buildFlowHTMLData converts the analysis result into the view model used by the HTML template.
-func buildFlowHTMLData(temporal TemporalAnalysisResult, source, version string, taCfg TemporalAnalysisConfig) flowHTMLData {
+func buildFlowHTMLData(temporal TemporalAnalysisResult, deviceTrace DeviceTraceAnalysisResult, source, version string, taCfg TemporalAnalysisConfig) flowHTMLData {
+	successStatuses := taCfg.successStatusSet()
 	data := flowHTMLData{
 		Generated:       time.Now().Format("2006-01-02 15:04:05"),
 		Source:          source,
@@ -5163,6 +5177,15 @@ func buildFlowHTMLData(temporal TemporalAnalysisResult, source, version string, 
 		StatusesChecked: temporal.StatusesChecked,
 		FlaggedCount:    len(temporal.Issues),
 		MissingCount:    len(temporal.Missing),
+	}
+
+	if deviceTrace.Enabled {
+		data.DeviceEnabled = true
+		data.DeviceNote = deviceTrace.Note
+		data.DeviceCount = len(deviceTrace.Devices)
+		data.DeviceFaultCount = deviceTrace.devicesWithFaults()
+		data.RootCauseCount = deviceTrace.totalFaultSignatures()
+		data.Devices = buildDeviceHTMLData(deviceTrace, taCfg)
 	}
 
 	for _, flow := range temporal.Flows {
@@ -5197,6 +5220,9 @@ func buildFlowHTMLData(temporal TemporalAnalysisResult, source, version string, 
 				block.State = "fail"
 			} else {
 				block.State = "ok"
+				// A passing step can still carry the failure it was told to record. Surfaced as a
+				// note so the reader need not open the payload drawer; never changes State.
+				block.InputStatusKey, block.InputStatus = firstNonSuccessTopLevelStatus(s.Input, successStatuses)
 			}
 			if block.Reason != "" {
 				block.DefectsChecked = taCfg.JiraDefectLookup.isEnabled()
@@ -5322,6 +5348,51 @@ const temporalFlowHTMLTemplate = `<!DOCTYPE html>
   .vignette { position:fixed; inset:0; z-index:0; pointer-events:none;
         background:radial-gradient(ellipse 120% 80% at 50% -10%, rgba(53,214,255,.07), transparent 60%); }
   .hud,.cmdbar,.shell,.signature { position:relative; z-index:1; }
+  .views { position:relative; z-index:1; display:flex; gap:0; padding:0 26px;
+           border-bottom:1px solid var(--edge); background:var(--deep); }
+  .vtab { appearance:none; background:transparent; border:0; border-bottom:2px solid transparent;
+          color:var(--dim); font:11px/1 var(--mono); letter-spacing:.18em; padding:13px 18px;
+          cursor:pointer; }
+  .vtab:hover { color:var(--txt); }
+  .vtab.on { color:var(--beam); border-bottom-color:var(--beam); }
+  .vtab.bad { color:var(--fail); }
+  .vtab.bad.on { border-bottom-color:var(--fail); }
+
+  .devwrap { position:relative; z-index:1; padding:20px 26px 60px; display:grid; gap:18px; }
+  .devcard { border:1px solid var(--edge); border-radius:4px; background:var(--panel); overflow:hidden; }
+  .devcard.bad { border-color:rgba(224,86,109,.3); }
+  .devbar { display:flex; gap:11px; align-items:center; flex-wrap:wrap; padding:12px 16px;
+            border-bottom:1px solid var(--edge); background:linear-gradient(180deg, rgba(53,214,255,.05), transparent); }
+  .devbar h2 { margin:0; font-size:14px; letter-spacing:.12em; }
+  .devmeta { font-size:10px; letter-spacing:.1em; color:var(--dim); overflow-wrap:anywhere; }
+  .devwf { padding:10px 16px; border-bottom:1px solid var(--edge); display:flex; gap:8px;
+           flex-wrap:wrap; align-items:center; }
+  .wfchip { font-size:10.5px; padding:3px 9px; border-radius:2px; color:#dcb3ba;
+            border:1px solid rgba(224,86,109,.3); background:rgba(224,86,109,.07); overflow-wrap:anywhere; }
+  .cause { padding:14px 16px; border-bottom:1px solid rgba(22,40,58,.6); }
+  .cause:last-child { border-bottom:0; }
+  .chead { display:flex; gap:10px; align-items:baseline; flex-wrap:wrap; }
+  .lvl { font-size:9.5px; letter-spacing:.16em; padding:2px 7px; border-radius:2px; flex:0 0 auto; }
+  .lvl.fail { color:var(--fail); border:1px solid rgba(224,86,109,.35); background:rgba(224,86,109,.08); }
+  .lvl.warn { color:var(--warn); border:1px solid rgba(255,176,46,.35); background:rgba(255,176,46,.08); }
+  .lvl.ok { color:var(--ok); border:1px solid rgba(34,224,177,.35); background:rgba(34,224,177,.08); }
+  .occ { font-size:10px; color:var(--dim); letter-spacing:.1em; flex:0 0 auto; }
+  .reason { font-size:13px; color:#e6c3c9; overflow-wrap:anywhere; white-space:pre-wrap; flex:1 1 260px; }
+  .cmeta { margin-top:7px; display:flex; gap:14px; flex-wrap:wrap; font-size:10px; color:var(--dim);
+           letter-spacing:.08em; overflow-wrap:anywhere; }
+  .cfull { margin-top:8px; font-size:11px; color:var(--dim); overflow-wrap:anywhere; white-space:pre-wrap; }
+  .cdet { margin-top:10px; }
+  .cdet summary { cursor:pointer; font-size:10px; letter-spacing:.14em; color:var(--beam); }
+  .traceids { margin:9px 0; display:flex; gap:6px; flex-wrap:wrap; }
+  .tchip { font-size:10px; padding:2px 7px; border:1px solid var(--edge); border-radius:2px; color:var(--dim); }
+  .chain2 { margin:6px 0 0; padding:0 0 0 18px; display:grid; gap:9px; }
+  .chain2 li { border-left:2px solid var(--edge); padding-left:11px; list-style:none; margin-left:-18px; }
+  .chain2 li.fail { border-left-color:var(--fail); }
+  .chain2 li.warn { border-left-color:var(--warn); }
+  .clv { font-size:9px; letter-spacing:.14em; color:var(--dim); display:block; }
+  .cmsg { display:block; font-size:11.5px; overflow-wrap:anywhere; white-space:pre-wrap; }
+  .csrc { display:block; font-size:9.5px; color:var(--dim); overflow-wrap:anywhere; margin-top:2px; }
+  .void.small { font-size:11px; padding:14px 16px; }
 
   .hud { display:flex; gap:20px; align-items:center; flex-wrap:wrap; justify-content:space-between;
          padding:18px 26px; border-bottom:1px solid var(--edge);
@@ -5447,6 +5518,16 @@ const temporalFlowHTMLTemplate = `<!DOCTYPE html>
            border:1px solid rgba(255,176,46,.35); border-radius:2px; padding:1px 7px; margin-bottom:6px; }
   .fault .msg { display:block; }
 
+  /* The step itself passed - amber, never the red .fault treatment. */
+  .innote { margin:6px 0 0 26px; padding:7px 12px; border-left:2px solid var(--warn);
+            background:linear-gradient(90deg, rgba(255,176,46,.07), transparent);
+            font-size:11.5px; line-height:1.5; color:#d8c39a;
+            display:flex; align-items:center; gap:9px; flex-wrap:wrap;
+            overflow-wrap:anywhere; }
+  .innote .inlbl { font-size:9px; letter-spacing:.16em; color:var(--warn);
+            border:1px solid rgba(255,176,46,.35); border-radius:2px; padding:1px 6px; flex:0 0 auto; }
+  .innote .inmsg { font-family:var(--mono); }
+
   .defects { margin-top:9px; padding-top:9px; border-top:1px dashed rgba(224,86,109,.3);
              display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
   .defects.none { border-top-color:var(--edge); }
@@ -5531,6 +5612,14 @@ const temporalFlowHTMLTemplate = `<!DOCTYPE html>
 </section>
 {{end}}
 
+<div class="views">
+  <button class="vtab on" type="button" data-view="flow">WORKFLOW FLOW &middot; {{len .Workflows}}</button>
+  {{if .DeviceEnabled}}
+  <button class="vtab{{if .DeviceFaultCount}} bad{{end}}" type="button" data-view="device">DEVICE ROOT CAUSE &middot; {{.RootCauseCount}}</button>
+  {{end}}
+</div>
+
+<div id="view-flow">
 <div class="cmdbar">
   <div class="field"><span class="pfx">&gt;</span><input type="search" id="q" placeholder="filter workflow or activity" autocomplete="off"></div>
   <label class="tgl"><input type="checkbox" id="onlybad"><span>faults only</span></label>
@@ -5599,6 +5688,12 @@ const temporalFlowHTMLTemplate = `<!DOCTYPE html>
           {{end}}
         </div>
         {{end}}
+        {{if .InputStatus}}
+        <div class="innote">
+          <span class="inlbl">INPUT</span>
+          <span class="inmsg">{{.InputStatusKey}} = {{.InputStatus}}</span>
+        </div>
+        {{end}}
         <div class="vault" hidden>
           <pre data-k="detail">{{.Detail}}</pre>
           <pre data-k="input">{{.Input}}</pre>
@@ -5612,6 +5707,80 @@ const temporalFlowHTMLTemplate = `<!DOCTYPE html>
     {{end}}
   </main>
 </div>
+</div>
+
+{{if .DeviceEnabled}}
+<div id="view-device" hidden>
+  <div class="devwrap">
+    {{if .DeviceNote}}<p class="void">{{.DeviceNote}}</p>{{end}}
+    {{if not .Devices}}{{if not .DeviceNote}}<p class="void">NO DEVICES CORRELATED IN THIS COLLECTION</p>{{end}}{{end}}
+    {{range .Devices}}
+    <section class="devcard {{if .OK}}ok{{else}}bad{{end}}">
+      <div class="devbar">
+        <span class="verdict {{if .OK}}ok{{else}}bad{{end}}">{{if .OK}}NOMINAL{{else}}FAULT{{end}}</span>
+        <h2>{{.Serial}}</h2>
+        <span class="tag">{{.Type}}</span>
+        <span class="devmeta">{{.Name}} &nbsp;/&nbsp; {{.IP}} &nbsp;/&nbsp; {{.TracesFound}} TRACES CORRELATED &nbsp;/&nbsp; {{.TracesWithFaults}} FAULTED</span>
+      </div>
+      {{if .TemporalFailures}}
+      <div class="devwf">
+        <span class="defhdr">REPORTED FAILURE(S) FROM TEMPORAL:</span>
+        {{range .TemporalFailures}}<span class="wfchip">{{.}}</span>{{end}}
+      </div>
+      {{end}}
+      {{if .EmptyNote}}<p class="void small">{{.EmptyNote}}</p>{{end}}
+      {{range .Causes}}
+      <article class="cause">
+        <div class="chead">
+          <span class="lvl {{.LevelClass}}">{{.Level}}</span>
+          <span class="occ">{{.Occurrences}} OCCURRENCE(S)</span>
+          <span class="reason">{{.Reason}}</span>
+        </div>
+        <div class="cmeta">
+          <span>trace {{.TraceID}}</span>
+          {{if .Services}}<span>service: {{.Services}}</span>{{end}}
+          {{if .Window}}<span>{{.Window}}</span>{{end}}
+        </div>
+        {{if .FullMessage}}<div class="cfull">{{.FullMessage}}</div>{{end}}
+        {{if .DefectsChecked}}
+        <div class="defects{{if not .Defects}} none{{end}}{{if and .Defects (not .DefectsExact)}} weak{{end}}">
+          {{if .DefectsFailed}}
+          <span class="defhdr">JIRA defect lookup failed - see the collector log.</span>
+          {{else if .Defects}}
+            {{if .DefectsExact}}
+            <span class="defhdr">KNOWN DEFECT{{if gt (len .Defects) 1}}S{{end}} - DO NOT FILE A DUPLICATE:</span>
+            {{else}}
+            <span class="defhdr">POSSIBLY RELATED - CONFIRM BEFORE TREATING AS A DUPLICATE:</span>
+            {{end}}
+            {{range .Defects}}
+            <a class="defchip {{.StatusClass}}" href="{{.URL}}" target="_blank" rel="noopener noreferrer" title="{{.Summary}}">{{.Key}} &middot; {{.Status}}</a>
+            {{end}}
+          {{else}}
+          <span class="defhdr">No matching defect found in JIRA.</span>
+          {{end}}
+          {{if .DefectQuery}}<span class="defq">searched {{.DefectQuery}}</span>{{end}}
+        </div>
+        {{end}}
+        <details class="cdet">
+          <summary>ERROR CHAIN ({{len .Chain}} LINE(S)) &amp; ALL TRACE IDS</summary>
+          <div class="traceids">{{range .TraceIDs}}<span class="tchip">{{.}}</span>{{end}}</div>
+          <ol class="chain2">
+            {{range .Chain}}
+            <li class="{{.LevelClass}}">
+              <span class="clv">{{.Level}}</span>
+              <span class="cmsg">{{.Message}}</span>
+              <span class="csrc">{{.Service}} &middot; {{.Source}}:{{.LineNo}}</span>
+            </li>
+            {{end}}
+          </ol>
+        </details>
+      </article>
+      {{end}}
+    </section>
+    {{end}}
+  </div>
+</div>
+{{end}}
 
 <aside class="drawer" id="drawer">
   <div class="dhead">
@@ -5649,6 +5818,9 @@ const temporalFlowHTMLTemplate = `<!DOCTYPE html>
   var onlybad = document.getElementById("onlybad");
   var slots = Array.prototype.slice.call(document.querySelectorAll(".slot"));
   var views = Array.prototype.slice.call(document.querySelectorAll(".wf"));
+  var vtabs = Array.prototype.slice.call(document.querySelectorAll(".vtab"));
+  var flowPane = document.getElementById("view-flow");
+  var devicePane = document.getElementById("view-device");
   var toastTimer = null;
   var current = -1;
   var activeCell = null;
@@ -5835,6 +6007,7 @@ const temporalFlowHTMLTemplate = `<!DOCTYPE html>
 
   document.addEventListener("keydown", function (e) {
     if (e.key === "Escape") { closeDrawer(); tip.style.display = "none"; return; }
+    if (flowPane && flowPane.hidden) { return; }
     if (e.key === "/" && document.activeElement !== q) { e.preventDefault(); q.focus(); return; }
     if (document.activeElement === q || !views[current]) { return; }
     var cells = Array.prototype.slice.call(views[current].querySelectorAll(".cell"));
@@ -5855,12 +6028,31 @@ const temporalFlowHTMLTemplate = `<!DOCTYPE html>
 
   views.forEach(markDeadLinks);
 
+  function showView(name) {
+    for (var i = 0; i < vtabs.length; i++) {
+      vtabs[i].classList.toggle("on", vtabs[i].getAttribute("data-view") === name);
+    }
+    if (flowPane) { flowPane.hidden = name !== "flow"; }
+    if (devicePane) { devicePane.hidden = name !== "device"; }
+    closeDrawer();
+    tip.style.display = "none";
+  }
+
+  for (var t = 0; t < vtabs.length; t++) {
+    vtabs[t].addEventListener("click", function (e) {
+      showView(e.currentTarget.getAttribute("data-view"));
+    });
+  }
+
   // Open on the first faulted workflow: the reason the report was generated.
   var start = 0;
   for (var i = 0; i < views.length; i++) {
     if (views[i].getAttribute("data-ok") === "false") { start = i; break; }
   }
   select(start);
+
+  // With no workflows to show, the device tab is the only thing worth landing on.
+  if (!views.length && devicePane) { showView("device"); }
 })();
 </script>
 </body>
@@ -5869,12 +6061,17 @@ const temporalFlowHTMLTemplate = `<!DOCTYPE html>
 
 // writeTemporalFlowHTMLReport emits the interactive flow report next to the text report. Failure
 // to write it is logged but never fails the run, since the text report already carries the data.
-func writeTemporalFlowHTMLReport(reportPath, source string, temporal TemporalAnalysisResult, taCfg TemporalAnalysisConfig) {
-	if !temporal.Enabled || !taCfg.wantsHTMLReport() || len(temporal.Flows) == 0 {
+func writeTemporalFlowHTMLReport(reportPath, source string, temporal TemporalAnalysisResult, deviceTrace DeviceTraceAnalysisResult, taCfg TemporalAnalysisConfig) {
+	if !taCfg.wantsHTMLReport() {
+		return
+	}
+	hasFlows := temporal.Enabled && len(temporal.Flows) > 0
+	hasDevices := deviceTrace.Enabled && len(deviceTrace.Devices) > 0
+	if !hasFlows && !hasDevices {
 		return
 	}
 	htmlPath := strings.TrimSuffix(reportPath, filepath.Ext(reportPath)) + "_temporal_flow.html"
-	data := buildFlowHTMLData(temporal, filepath.Base(source), appVersion, taCfg)
+	data := buildFlowHTMLData(temporal, deviceTrace, filepath.Base(source), appVersion, taCfg)
 	if err := writeTemporalFlowHTML(htmlPath, data); err != nil {
 		logger.Warn("Failed to write Temporal flow HTML report: %v", err)
 		return
@@ -5957,30 +6154,84 @@ func extractJSONObjects(text string) []string {
 	return objects
 }
 
+// topLevelStatusFieldsIn returns the status-like fields declared directly on obj, keys visited in
+// sorted order for deterministic output. Matching is TOP-LEVEL ONLY, unlike the recursive
+// collectStatusFields used for workflow results: activity payloads can be ~700KB of device
+// configuration whose nested *_status fields describe device state, not the activity's verdict.
+func topLevelStatusFieldsIn(obj map[string]interface{}) []jsonStatusField {
+	keys := make([]string, 0, len(obj))
+	for k := range obj {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	var fields []jsonStatusField
+	for _, k := range keys {
+		lk := strings.ToLower(k)
+		if lk != "status" && !strings.HasSuffix(lk, "_status") {
+			continue
+		}
+		s, isString := obj[k].(string)
+		if !isString {
+			continue
+		}
+		if s = strings.TrimSpace(s); s == "" {
+			continue
+		}
+		fields = append(fields, jsonStatusField{Key: k, Value: s, Owner: obj})
+	}
+	return fields
+}
+
+// firstNonSuccessTopLevelStatus returns the first status-like field in an activity INPUT payload
+// carrying a non-success value. Informational only: an activity handed a failing status to record
+// (e.g. UpdateDeviceDeploymentStatus) still executed correctly, so callers must not treat this as
+// a failure of the step itself.
+func firstNonSuccessTopLevelStatus(text string, successStatuses map[string]bool) (key, value string) {
+	for _, raw := range extractJSONObjects(text) {
+		var obj map[string]interface{}
+		if err := json.Unmarshal([]byte(raw), &obj); err != nil {
+			continue
+		}
+		for _, f := range topLevelStatusFieldsIn(obj) {
+			if !successStatuses[strings.ToLower(f.Value)] {
+				return f.Key, f.Value
+			}
+		}
+	}
+	return "", ""
+}
+
 // extractActivityStatusFailures parses an activity output payload and returns one issue per JSON
-// object whose "status" field is not a recognized success value, plus the number of status fields
+// object whose verdict is not a recognized success value, plus the number of status fields
 // actually inspected. A zero count means the payload carried nothing to validate — which is not
 // the same as a clean result.
+//
+// Activities name their verdict inconsistently ("status", but also "overall_status"), so any
+// top-level key called status or ending in _status counts.
 func extractActivityStatusFailures(outputText string, successStatuses map[string]bool) (issues []TemporalActivityIssue, statusesChecked int) {
 	for _, raw := range extractJSONObjects(outputText) {
 		var obj map[string]interface{}
 		if err := json.Unmarshal([]byte(raw), &obj); err != nil {
 			continue
 		}
-		status, isString := obj["status"].(string)
-		if !isString {
+
+		failure := ""
+		for _, f := range topLevelStatusFieldsIn(obj) {
+			statusesChecked++
+			if successStatuses[strings.ToLower(f.Value)] {
+				continue
+			}
+			if failure == "" {
+				failure = f.Value
+			}
+		}
+		if failure == "" {
 			continue
 		}
-		status = strings.TrimSpace(status)
-		if status == "" {
-			continue
-		}
-		statusesChecked++
-		if successStatuses[strings.ToLower(status)] {
-			continue
-		}
+
 		issues = append(issues, TemporalActivityIssue{
-			Status:        status,
+			Status:        failure,
 			StatusMessage: strings.TrimSpace(asString(obj["status_message"])),
 			DeviceSerial:  asString(obj["device_serial_number"]),
 			DeviceID:      asString(obj["device_id"]),
@@ -7505,7 +7756,8 @@ func analyzeDownloadedLogs(archivePath, outputDir string, logAnalysisConfig stru
 		Patterns []string `yaml:"patterns"`
 		Severity string   `yaml:"severity"`
 	} `yaml:"errorGroups"`
-	TemporalAnalysis TemporalAnalysisConfig `yaml:"temporalAnalysis"`
+	TemporalAnalysis       TemporalAnalysisConfig       `yaml:"temporalAnalysis"`
+	DeviceTraceCorrelation DeviceTraceCorrelationConfig `yaml:"deviceTraceCorrelation"`
 }) error {
 	if !logAnalysisConfig.Enabled {
 		logger.Debug("Log analysis is disabled")
@@ -7691,6 +7943,10 @@ func analyzeDownloadedLogs(archivePath, outputDir string, logAnalysisConfig stru
 		logger.Debug("Temporal activity status validation is disabled")
 	}
 
+	// Step 3d: Correlate device serials to cluster-log trace IDs and their root causes
+	deviceTrace := runDeviceTraceCorrelation(logFiles, extractDir, temporal,
+		logAnalysisConfig.DeviceTraceCorrelation, []string{outputDir, archivePath, extractDir})
+
 	// Step 4: Correlate errors across files
 	correlatedIssues := correlateErrors(allSummaries, globalPatternCounts, patternFileMap)
 
@@ -7723,16 +7979,16 @@ func analyzeDownloadedLogs(archivePath, outputDir string, logAnalysisConfig stru
 	}
 	reportPath := filepath.Join(outputDir, reportFileName)
 	err = generateAnalyticsReport(reportPath, allSummaries, correlatedIssues,
-		globalPatternCounts, logAnalysisConfig, totalMatchesFound, archivePath, correlationIDIssues, podStatusIssues, temporal)
+		globalPatternCounts, logAnalysisConfig, totalMatchesFound, archivePath, correlationIDIssues, podStatusIssues, temporal, deviceTrace)
 	if err != nil {
 		return fmt.Errorf("failed to generate analytics report: %v", err)
 	}
 
 	logger.Info("Log analytics report generated: %s", reportPath)
-	writeTemporalFlowHTMLReport(reportPath, archivePath, temporal, logAnalysisConfig.TemporalAnalysis)
+	writeTemporalFlowHTMLReport(reportPath, archivePath, temporal, deviceTrace, logAnalysisConfig.TemporalAnalysis)
 
 	// Print a summary to the console
-	printAnalyticsSummary(allSummaries, correlatedIssues, totalMatchesFound, temporal)
+	printAnalyticsSummary(allSummaries, correlatedIssues, totalMatchesFound, temporal, deviceTrace)
 
 	return nil
 }
@@ -7758,7 +8014,8 @@ func analyzeLocalDirectory(targetPath string, reportOutputDir string, logAnalysi
 		Patterns []string `yaml:"patterns"`
 		Severity string   `yaml:"severity"`
 	} `yaml:"errorGroups"`
-	TemporalAnalysis TemporalAnalysisConfig `yaml:"temporalAnalysis"`
+	TemporalAnalysis       TemporalAnalysisConfig       `yaml:"temporalAnalysis"`
+	DeviceTraceCorrelation DeviceTraceCorrelationConfig `yaml:"deviceTraceCorrelation"`
 }) error {
 	logger.Info("%s", strings.Repeat("=", 70))
 	logger.Info("  LOG ANALYZER — Standalone Local Log Analysis")
@@ -8000,6 +8257,10 @@ func analyzeLocalDirectory(targetPath string, reportOutputDir string, logAnalysi
 		logger.Debug("Temporal activity status validation is disabled")
 	}
 
+	// Device serial -> trace ID -> root cause correlation
+	deviceTrace := runDeviceTraceCorrelation(logFiles, baseDir, temporal,
+		logAnalysisConfig.DeviceTraceCorrelation, []string{targetPath, reportOutputDir, baseDir})
+
 	// Correlate errors across files
 	correlatedIssues := correlateErrors(allSummaries, globalPatternCounts, patternFileMap)
 
@@ -8024,17 +8285,17 @@ func analyzeLocalDirectory(targetPath string, reportOutputDir string, logAnalysi
 
 	reportPath := filepath.Join(reportOutputDir, reportFileName)
 	err = generateAnalyticsReport(reportPath, allSummaries, correlatedIssues,
-		globalPatternCounts, logAnalysisConfig, totalMatchesFound, targetPath, correlationIDIssues, podStatusIssues, temporal)
+		globalPatternCounts, logAnalysisConfig, totalMatchesFound, targetPath, correlationIDIssues, podStatusIssues, temporal, deviceTrace)
 	if err != nil {
 		return fmt.Errorf("failed to generate analytics report: %v", err)
 	}
 
 	logger.Info("")
 	logger.Info("Log analytics report generated: %s", reportPath)
-	writeTemporalFlowHTMLReport(reportPath, targetPath, temporal, logAnalysisConfig.TemporalAnalysis)
+	writeTemporalFlowHTMLReport(reportPath, targetPath, temporal, deviceTrace, logAnalysisConfig.TemporalAnalysis)
 
 	// Print console summary
-	printAnalyticsSummary(allSummaries, correlatedIssues, totalMatchesFound, temporal)
+	printAnalyticsSummary(allSummaries, correlatedIssues, totalMatchesFound, temporal, deviceTrace)
 
 	return nil
 }
@@ -8510,8 +8771,9 @@ func generateAnalyticsReport(reportPath string, summaries []FileAnalysisSummary,
 			Patterns []string `yaml:"patterns"`
 			Severity string   `yaml:"severity"`
 		} `yaml:"errorGroups"`
-		TemporalAnalysis TemporalAnalysisConfig `yaml:"temporalAnalysis"`
-	}, totalMatches int, archivePath string, correlationIDIssues []CorrelationIDIssue, podStatusIssues []PodStatusIssue, temporal TemporalAnalysisResult) error {
+		TemporalAnalysis       TemporalAnalysisConfig       `yaml:"temporalAnalysis"`
+		DeviceTraceCorrelation DeviceTraceCorrelationConfig `yaml:"deviceTraceCorrelation"`
+	}, totalMatches int, archivePath string, correlationIDIssues []CorrelationIDIssue, podStatusIssues []PodStatusIssue, temporal TemporalAnalysisResult, deviceTrace DeviceTraceAnalysisResult) error {
 
 	file, err := os.Create(reportPath)
 	if err != nil {
@@ -8545,6 +8807,10 @@ func generateAnalyticsReport(reportPath string, summaries []FileAnalysisSummary,
 	if len(temporal.Missing) > 0 {
 		missingOrder, _ := groupMissingByActivity(temporal.Missing)
 		fmt.Fprintf(w, "  Temporal Activities That Never Ran: %s\n", strings.Join(missingOrder, ", "))
+	}
+	if deviceTrace.Enabled && len(deviceTrace.Devices) > 0 {
+		fmt.Fprintf(w, "  Device Root Causes: %d across %d device(s)\n",
+			deviceTrace.totalFaultSignatures(), deviceTrace.devicesWithFaults())
 	}
 	fmt.Fprintln(w, strings.Repeat("=", 80))
 	fmt.Fprintln(w)
@@ -8692,6 +8958,11 @@ func generateAnalyticsReport(reportPath string, summaries []FileAnalysisSummary,
 			fmt.Fprintln(w, "  "+strings.Repeat("=", 76))
 			fmt.Fprintln(w)
 		}
+	}
+
+	// ---- SECTION 0B: DEVICE FAILURE ROOT CAUSE ----
+	if deviceTrace.Enabled {
+		writeDeviceTraceSection(w, deviceTrace)
 	}
 
 	// ---- SECTION 1: EXECUTIVE SUMMARY ----
@@ -8975,7 +9246,7 @@ func truncateLine(line string, maxLen int) string {
 }
 
 // printAnalyticsSummary outputs a concise summary to the console
-func printAnalyticsSummary(summaries []FileAnalysisSummary, correlatedIssues []CorrelatedIssue, totalMatches int, temporal TemporalAnalysisResult) {
+func printAnalyticsSummary(summaries []FileAnalysisSummary, correlatedIssues []CorrelatedIssue, totalMatches int, temporal TemporalAnalysisResult, deviceTrace DeviceTraceAnalysisResult) {
 	logger.Info("%s", "="+strings.Repeat("=", 50))
 	logger.Info("  LOG ANALYTICS SUMMARY")
 	logger.Info("%s", "="+strings.Repeat("=", 50))
@@ -9002,6 +9273,21 @@ func printAnalyticsSummary(summaries []FileAnalysisSummary, correlatedIssues []C
 				for i, wf := range wfs {
 					logger.Warn("          %d. %s", i+1, wf)
 				}
+			}
+		}
+	}
+
+	if deviceTrace.Enabled && len(deviceTrace.Devices) > 0 {
+		logger.Info("  DEVICE FAILURE ROOT CAUSE (serial -> trace ID -> error):")
+		for _, dev := range deviceTrace.Devices {
+			if len(dev.Signatures) == 0 {
+				logger.Info("    %s: %d trace(s) correlated, no fault-level line found", dev.Serial, dev.TracesFound)
+				continue
+			}
+			logger.Warn("    %s: %d root cause(s) across %d faulted trace(s)", dev.Serial, len(dev.Signatures), dev.TracesWithFaults)
+			for _, sig := range dev.Signatures {
+				logger.Warn("      - [%s x%d] %s", strings.ToUpper(sig.Level), sig.Occurrences, sig.RootCause)
+				logger.Warn("        trace %s", sig.TraceID)
 			}
 		}
 	}

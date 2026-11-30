@@ -597,6 +597,8 @@ type TemporalWorkflowCollectionConfig struct {
 	EndDate                     string              `yaml:"endDate"`                               // Only workflows started on/before this date (YYYY-MM-DD inclusive, or RFC3339 exclusive); empty = no bound
 	FallbackToUnfilteredListing *bool               `yaml:"fallbackToUnfilteredListing,omitempty"` // When the OwnerId query finds nothing, list unfiltered and match the owner from the ID (default: true)
 	WorkflowActivitySets        map[string][]string `yaml:"workflowActivitySets"`                  // Per-workflow-type activity lists keyed by workflow ID prefix (e.g. "deploy-site")
+	WorkflowExpectedActivities  map[string][]string `yaml:"workflowExpectedActivities,omitempty"`  // Activities that must run, keyed by "<prefix>" or "<prefix>#<root|child|batch>"; when set, only these are reported as "never ran"
+	CollectDeploymentTree       *bool               `yaml:"collectDeploymentTree,omitempty"`       // Collect the parent, per-profile children and every batch of each selected deployment (default: true)
 	OwnerID                     string              `yaml:"-"`                                     // Resolved ownerID injected at runtime (not from yaml)
 }
 
@@ -617,6 +619,10 @@ func (c TemporalWorkflowCollectionConfig) additionalPrefixes() []string {
 
 func (c TemporalWorkflowCollectionConfig) fallbackEnabled() bool {
 	return c.FallbackToUnfilteredListing == nil || *c.FallbackToUnfilteredListing
+}
+
+func (c TemporalWorkflowCollectionConfig) deploymentTreeEnabled() bool {
+	return c.CollectDeploymentTree == nil || *c.CollectDeploymentTree
 }
 
 // TemporalScheduleCollectionConfig configures Temporal schedule collection. Schedule IDs look like
@@ -1750,7 +1756,7 @@ func collectKubernetesLogs(awsClient *ssh.Client, logFileName, userID, tempDir s
 
 	// Collect ZTF onboarding workflow information before archiving (if enabled and defaultEP1Logs is true)
 	if defaultEP1Logs && ztfOnboardConfig.Enabled {
-		err = collectZtfOnboardWorkflows(awsClient, ztfOnboardConfig, temporalConfig.WorkflowActivitySets, temporalOpts, tempDir, finalLogFileName)
+		err = collectZtfOnboardWorkflows(awsClient, ztfOnboardConfig, temporalConfig.WorkflowActivitySets, temporalConfig.WorkflowExpectedActivities, temporalOpts, tempDir, finalLogFileName)
 		if err != nil {
 			logger.Warn("ZTF onboarding workflow collection failed: %v", err)
 			// Don't return here - continue with archive creation
@@ -3921,6 +3927,9 @@ func collectTemporalWorkflowInfo(awsClient *ssh.Client, temporalConfig TemporalW
 		} else if temporalConfig.WorkflowIdKeyword != "" {
 			parts = append(parts, "workflowIdKeyword="+temporalConfig.WorkflowIdKeyword)
 		}
+		if temporalConfig.deploymentTreeEnabled() && !opts.AllWorkflows {
+			parts = append(parts, "collectDeploymentTree (numberOfWorkflows counts deployments)")
+		}
 		if !opts.StartTime.IsZero() || !opts.EndTime.IsZero() {
 			parts = append(parts, describeDateRange(opts.StartTime, opts.EndTime))
 		}
@@ -3947,7 +3956,24 @@ func collectTemporalWorkflowInfo(awsClient *ssh.Client, temporalConfig TemporalW
 	} else if temporalConfig.WorkflowIdKeyword != "" {
 		logger.Info("Filtering workflows to those containing '%s' in their ID (workflowIdKeyword)", temporalConfig.WorkflowIdKeyword)
 	}
-	workflowIDs := selectWorkflowIDs(allIDs, temporalConfig.WorkflowIdPrefix, temporalConfig.WorkflowIdKeyword, numberOfWorkflows, opts.AllWorkflows, opts.SkipWorkflowPrefixes)
+	useTrees := temporalConfig.deploymentTreeEnabled() && !opts.AllWorkflows
+	var workflowIDs []string
+	if useTrees {
+		// numberOfWorkflows counts deployments: take the N newest distinct roots among the keyword
+		// matches, then collect each whole tree (parent, per-profile children, every batch).
+		candidates := selectWorkflowIDs(allIDs, temporalConfig.WorkflowIdPrefix, temporalConfig.WorkflowIdKeyword, len(allIDs), false, nil)
+		roots := selectDeploymentRoots(candidates, numberOfWorkflows)
+		if len(roots) > 0 {
+			logger.Info("collectDeploymentTree: expanding %d deployment(s) to their parent, children and batches", len(roots))
+			trees := expandDeploymentTrees(awsClient, adminPod, kubeNamespace, temporalNamespace, roots, allIDs)
+			for _, t := range trees {
+				workflowIDs = append(workflowIDs, t.Members...)
+			}
+			writeFileToRemote(awsClient, fmt.Sprintf("%s/deployment_trees.txt", temporalOutputDir), formatDeploymentTrees(trees, time.Now()))
+		}
+	} else {
+		workflowIDs = selectWorkflowIDs(allIDs, temporalConfig.WorkflowIdPrefix, temporalConfig.WorkflowIdKeyword, numberOfWorkflows, opts.AllWorkflows, opts.SkipWorkflowPrefixes)
+	}
 	collected := make(map[string]bool)
 	if len(workflowIDs) == 0 {
 		logger.Warn("No workflow IDs found matching the criteria")
@@ -3962,7 +3988,7 @@ func collectTemporalWorkflowInfo(awsClient *ssh.Client, temporalConfig TemporalW
 		}
 
 		// Step 4: For each workflow, collect detailed information.
-		if err := collectWorkflowDetails(awsClient, adminPod, kubeNamespace, temporalNamespace, workflowIDs, temporalConfig.WorkflowActivitySets, opts.ForceAllActivities, temporalOutputDir, "deploy_workflows"); err != nil {
+		if err := collectWorkflowDetails(awsClient, adminPod, kubeNamespace, temporalNamespace, workflowIDs, temporalConfig.WorkflowActivitySets, temporalConfig.WorkflowExpectedActivities, opts.ForceAllActivities, temporalOutputDir, "deploy_workflows"); err != nil {
 			return err
 		}
 		for _, id := range workflowIDs {
@@ -4000,7 +4026,7 @@ func collectTemporalWorkflowInfo(awsClient *ssh.Client, temporalConfig TemporalW
 			}
 			candidates = mergeWorkflowIDLists(kindIDs, allIDs)
 		}
-		collected = collectAdditionalWorkflowKinds(awsClient, adminPod, kubeNamespace, temporalNamespace, candidates, prefixes, perPrefix, collected, temporalConfig.WorkflowActivitySets, opts.ForceAllActivities, temporalOutputDir)
+		collected = collectAdditionalWorkflowKinds(awsClient, adminPod, kubeNamespace, temporalNamespace, candidates, prefixes, perPrefix, useTrees, collected, temporalConfig.WorkflowActivitySets, temporalConfig.WorkflowExpectedActivities, opts.ForceAllActivities, temporalOutputDir)
 	}
 
 	logger.Info("Temporal workflow collection completed: %d workflow(s) collected", len(collected))
@@ -4036,14 +4062,45 @@ func listWorkflowKindsByPrefix(awsClient *ssh.Client, adminPod, kubeNamespace, t
 	return ids, b.String(), failed
 }
 
+// expandDeploymentTrees finds every workflow of each root's deployment (parent, per-profile
+// children and all batches) with a WorkflowId STARTS_WITH query, merged with members already in
+// knownIDs so the result is never smaller than the main listing showed. No date bound is applied,
+// so a tree that straddles the date window is still collected whole.
+func expandDeploymentTrees(awsClient *ssh.Client, adminPod, kubeNamespace, temporalNamespace string, roots, knownIDs []string) []deploymentTree {
+	var trees []deploymentTree
+	for _, root := range roots {
+		candidates := knownIDs
+		if query, ok := buildPrefixVisibilityQuery(root, time.Time{}, time.Time{}); ok {
+			out, stderr, err := listTemporalWorkflows(awsClient, adminPod, kubeNamespace, temporalNamespace, query)
+			if err != nil {
+				logger.Warn("Deployment tree listing for '%s' failed: %v%s; using members from the main listing only", root, err, stderrSuffix(stderr))
+			} else {
+				candidates = mergeWorkflowIDLists(extractWorkflowIDs(out, root, "", math.MaxInt), knownIDs)
+			}
+		}
+		members, capped := capDeploymentTree(orderDeploymentTree(root, candidates))
+		if capped {
+			logger.Warn("Deployment '%s' has more than %d workflows; collecting the first %d", root, maxAllWorkflows, maxAllWorkflows)
+		}
+		if len(members) > 0 {
+			trees = append(trees, deploymentTree{Root: root, Members: members})
+		}
+	}
+	return trees
+}
+
 // collectAdditionalWorkflowKinds collects, per prefix, the newest workflows of kinds that the main
 // pass's workflowIdKeyword never selects. Each kind gets its own activity status report.
 // Returns the updated set of collected workflow IDs.
-func collectAdditionalWorkflowKinds(awsClient *ssh.Client, adminPod, kubeNamespace, temporalNamespace string, candidateIDs, prefixes []string, perPrefix int, collected map[string]bool, workflowActivitySets map[string][]string, forceAllActivities bool, temporalOutputDir string) map[string]bool {
+func collectAdditionalWorkflowKinds(awsClient *ssh.Client, adminPod, kubeNamespace, temporalNamespace string, candidateIDs, prefixes []string, perPrefix int, deploymentTrees bool, collected map[string]bool, workflowActivitySets, workflowExpectedActivities map[string][]string, forceAllActivities bool, temporalOutputDir string) map[string]bool {
 	logger.Info("%s", strings.Repeat("-", 70))
 	logger.Info("  ADDITIONAL WORKFLOW KINDS - %s", strings.Join(prefixes, ", "))
 	logger.Info("%s", strings.Repeat("-", 70))
-	for _, sel := range selectAdditionalWorkflowIDs(candidateIDs, prefixes, collected, perPrefix) {
+	selections := selectAdditionalWorkflowIDs(candidateIDs, prefixes, collected, perPrefix)
+	if deploymentTrees {
+		selections = selectAdditionalDeploymentTrees(candidateIDs, prefixes, collected, perPrefix)
+	}
+	for _, sel := range selections {
 		if len(sel.IDs) == 0 {
 			logger.Info("No '%s' workflows found in the listing", sel.Prefix)
 			continue
@@ -4053,7 +4110,7 @@ func collectAdditionalWorkflowKinds(awsClient *ssh.Client, adminPod, kubeNamespa
 			logger.Info("  %d. %s", i+1, id)
 		}
 		label := "additional_" + strings.TrimSuffix(sel.Prefix, "-")
-		if err := collectWorkflowDetails(awsClient, adminPod, kubeNamespace, temporalNamespace, sel.IDs, workflowActivitySets, forceAllActivities, temporalOutputDir, label); err != nil {
+		if err := collectWorkflowDetails(awsClient, adminPod, kubeNamespace, temporalNamespace, sel.IDs, workflowActivitySets, workflowExpectedActivities, forceAllActivities, temporalOutputDir, label); err != nil {
 			logger.Warn("Collection of '%s' workflows failed: %v", sel.Prefix, err)
 			continue
 		}
@@ -4070,7 +4127,7 @@ func collectAdditionalWorkflowKinds(awsClient *ssh.Client, adminPod, kubeNamespa
 // round-trips), it fetches the full event history JSON once per workflow and decodes everything
 // locally. Shared by collectTemporalWorkflowInfo (deploy-site/deploy-device style workflows and the
 // additional workflow kinds) and collectZtfOnboardWorkflows (ztf-onboard-... workflows).
-func collectWorkflowDetails(awsClient *ssh.Client, adminPod, kubeNamespace, temporalNamespace string, workflowIDs []string, workflowActivitySets map[string][]string, forceAllActivities bool, temporalOutputDir, reportLabel string) error {
+func collectWorkflowDetails(awsClient *ssh.Client, adminPod, kubeNamespace, temporalNamespace string, workflowIDs []string, workflowActivitySets, workflowExpectedActivities map[string][]string, forceAllActivities bool, temporalOutputDir, reportLabel string) error {
 	var flaggedActivities []TemporalActivityIssue
 	var missingActivities []TemporalMissingActivity
 	statusesChecked := 0
@@ -4191,7 +4248,29 @@ func collectWorkflowDetails(awsClient *ssh.Client, adminPod, kubeNamespace, temp
 			logger.Info("  Matched workflowActivitySets['%s'] (%d activities) for workflow %s", matchedKey, len(activityNames), workflowID)
 		}
 
-		if len(activityNames) > 0 {
+		// With workflowExpectedActivities configured, only expected activities count as "never
+		// ran", including ones outside the collected set. Optional activities that did not run
+		// (rollback, offline, conflict paths) are not reported as missing.
+		expectedMode := len(workflowExpectedActivities) > 0
+		expectedList, _ := resolveExpectedActivities(workflowID, workflowExpectedActivities)
+		expected := make(map[string]bool, len(expectedList))
+		collecting := make(map[string]bool, len(activityNames))
+		for _, n := range activityNames {
+			collecting[n] = true
+		}
+		var missingExpected []string
+		for _, n := range expectedList {
+			if n = strings.TrimSpace(n); n == "" {
+				continue
+			}
+			expected[n] = true
+			if !collecting[n] && len(findScheduledEventsByName(history.Events, n)) == 0 {
+				missingExpected = append(missingExpected, n)
+				collecting[n] = true
+			}
+		}
+
+		if len(activityNames) > 0 || len(missingExpected) > 0 {
 			activitiesDir := fmt.Sprintf("%s/%s_activities", temporalOutputDir, safeWfID)
 			if mkdirActSession, mkErr := awsClient.NewSession(); mkErr == nil {
 				executeCommandAsRoot(mkdirActSession, fmt.Sprintf("mkdir -p %s", activitiesDir))
@@ -4202,6 +4281,10 @@ func collectWorkflowDetails(awsClient *ssh.Client, adminPod, kubeNamespace, temp
 			for _, activityName := range activityNames {
 				occurrences := findScheduledEventsByName(history.Events, activityName)
 				if len(occurrences) == 0 {
+					if expectedMode && !expected[activityName] {
+						logger.Debug("  Optional activity '%s' did not run in workflow %s", activityName, workflowID)
+						continue
+					}
 					logger.Warn("  Activity '%s' not found in workflow %s history", activityName, workflowID)
 					summaryLines = append(summaryLines, fmt.Sprintf("%s | NOT_FOUND", activityName))
 					missingActivities = append(missingActivities, TemporalMissingActivity{WorkflowID: workflowID, Activity: activityName})
@@ -4291,6 +4374,12 @@ func collectWorkflowDetails(awsClient *ssh.Client, adminPod, kubeNamespace, temp
 					}
 					summaryLines = append(summaryLines, summaryLine)
 				}
+			}
+
+			for _, activityName := range missingExpected {
+				logger.Warn("  Expected activity '%s' never ran in workflow %s", activityName, workflowID)
+				summaryLines = append(summaryLines, fmt.Sprintf("%s | NOT_FOUND", activityName))
+				missingActivities = append(missingActivities, TemporalMissingActivity{WorkflowID: workflowID, Activity: activityName})
 			}
 
 			writeFileToRemote(awsClient, fmt.Sprintf("%s/summary.txt", activitiesDir), strings.Join(summaryLines, "\n")+"\n")
@@ -4388,7 +4477,7 @@ func writeTemporalActivityStatusReport(awsClient *ssh.Client, temporalOutputDir,
 // are collected (multiple serials = multiple filters applied, OR'd together). If empty, falls back
 // to the most recent NumberOfWorkflows matching workflows (newest-first, same convention as
 // temporalWorkflowCollection.numberOfWorkflows), or up to maxAllWorkflows with --all-workflows.
-func collectZtfOnboardWorkflows(awsClient *ssh.Client, ztfConfig ZtfOnboardWorkflowConfig, workflowActivitySets map[string][]string, opts TemporalRunOptions, tempDir, finalLogFileName string) error {
+func collectZtfOnboardWorkflows(awsClient *ssh.Client, ztfConfig ZtfOnboardWorkflowConfig, workflowActivitySets, workflowExpectedActivities map[string][]string, opts TemporalRunOptions, tempDir, finalLogFileName string) error {
 	if !ztfConfig.Enabled {
 		logger.Debug("ZTF onboarding workflow collection is disabled")
 		return nil
@@ -4591,7 +4680,7 @@ func collectZtfOnboardWorkflows(awsClient *ssh.Client, ztfConfig ZtfOnboardWorkf
 		logger.Info("  %d. %s", i+1, wfID)
 	}
 
-	if err := collectWorkflowDetails(awsClient, adminPod, kubeNamespace, temporalNamespace, selectedIDs, workflowActivitySets, opts.ForceAllActivities, temporalOutputDir, "ztf_onboard"); err != nil {
+	if err := collectWorkflowDetails(awsClient, adminPod, kubeNamespace, temporalNamespace, selectedIDs, workflowActivitySets, workflowExpectedActivities, opts.ForceAllActivities, temporalOutputDir, "ztf_onboard"); err != nil {
 		return err
 	}
 
@@ -14610,7 +14699,7 @@ func main() {
 			}
 
 			if ztfConfig.Enabled {
-				if err := collectZtfOnboardWorkflows(awsClient, ztfConfig, twConfig.WorkflowActivitySets, temporalOpts, tempDir, finalLogFileName); err != nil {
+				if err := collectZtfOnboardWorkflows(awsClient, ztfConfig, twConfig.WorkflowActivitySets, twConfig.WorkflowExpectedActivities, temporalOpts, tempDir, finalLogFileName); err != nil {
 					logger.Error("ZTF onboarding workflow collection failed: %v", err)
 				}
 			} else {

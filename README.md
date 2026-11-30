@@ -543,7 +543,7 @@ Automatic error detection and severity classification across collected logs. Gen
   temporalWorkflowCollection:
     enabled: true
     workflowIdPrefix: ""                    # Filter by prefix or empty for all
-    numberOfWorkflows: 3                    # 1-20 recent workflows
+    numberOfWorkflows: 3                    # 1-20 recent workflows (deployments with collectDeploymentTree)
     namespace: "configuration"               # Temporal namespace
     kubeNamespace: "common"                  # Kubernetes namespace hosting the temporal-admintools pod
     filterByOwnerID: true                    # Filter workflows by resolved ownerID
@@ -556,6 +556,7 @@ Automatic error detection and severity classification across collected logs. Gen
     startDate: ""                            # Only workflows started on/after (YYYY-MM-DD UTC, or RFC3339)
     endDate: ""                              # Only workflows started on/before (YYYY-MM-DD = whole UTC day)
     fallbackToUnfilteredListing: true        # If the OwnerId query finds nothing, match the owner from the ID
+    collectDeploymentTree: true              # Collect each deployment's parent, children and every batch
 
     # Per-workflow-type activity lists, keyed by workflow ID prefix (longest match wins).
     # Each activity gets its own {Activity}_input.txt / {Activity}_output.txt / {Activity}_status.txt file.
@@ -580,6 +581,14 @@ python3 scripts/temporal_drift_check.py <path-to-xcloud-platform-services>   # e
 
 It reports workflow ID kinds that no collector setting lists, and activity names in `config.yaml` that the Configuration service no longer registers or invokes.
 
+`workflowExpectedActivities` decides which activities are reported as **never ran**. When it is set, only the listed activities count as missing, so optional activities that legitimately did not run (rollback, offline device, conflict block, no change) no longer show up as false alarms; when it is absent, every configured activity that did not run is reported, as before. Keys are a workflow ID prefix, optionally qualified by role: `#batch` (`<id>-batch-<n>`), `#child` (`<id>-child-<i>`) or `#root`. A role-qualified key wins over an unqualified one; within each, the longest prefix wins.
+
+```yaml
+    workflowExpectedActivities:
+      deploy-site#batch: [ResetDeviceDeploymentSummary, GetDeviceType, UpdateDeviceDeploymentStatus,
+                          SetDeviceDeploymentError, UpdateSiteSummariesForBatch]
+```
+
 **Workflow ID formats.** PlatformServices 25.16 moved every workflow and schedule ID to one grammar,
 `<kind>-<subject>-[<timestamp>-]own<ownerID>-cust<customerID>[-<suffix>]`. Both it and the older format are understood:
 
@@ -597,6 +606,7 @@ The owner is matched on the labelled `-own<ownerID>-cust<customerID>` token, so 
 - Workflows are listed via `temporal workflow list` (with `--query 'OwnerId="<ownerID>"'` when `filterByOwnerID` is on, plus `StartTime` bounds when a date range is set) and saved to `workflow_list.txt`, including the exact query and anything the CLI printed on stderr, so a rejected query no longer looks like an empty result.
 - If the owner-filtered listing is empty or fails and `fallbackToUnfilteredListing` is on (the default), the listing is repeated without the owner query and only workflows whose ID carries the ownerID are kept. If none of the listed IDs carry an owner token at all, the newest workflows are used with a prominent `OWNER NOT VERIFIED` warning.
 - If `workflowIdKeyword` is set (default `"batch"`), only workflow IDs containing that substring (case-insensitive) are kept — e.g. `deploy-site-CP1-...-batch-1` is kept while its non-batch parent `deploy-site-CP1-...` is excluded. This is a generic substring filter, not limited to the word "batch" — set it to whatever distinguishes the workflows you care about. This filter runs before `numberOfWorkflows` is applied, so you still get the most recent N *matching* workflows. Set `workflowIdKeyword: ""` to disable and include every workflow.
+- With `collectDeploymentTree: true` (the default; a missing key also means true), `numberOfWorkflows` counts **deployments**. The newest N distinct deployments among the keyword matches are each expanded with `WorkflowId STARTS_WITH "<parent>"` (no date bound, so a deployment is never cut in half) to the parent workflow (which runs `CreateAndPersistPendingIntent`), any per-profile children (`<parent>-child-<i>`) and every batch, capped at 200 workflows per deployment. The grouping is written to `deployment_trees.txt`. The `auto-deploy-*` additional kinds are grouped the same way. `--all-workflows` skips the grouping. Set `collectDeploymentTree: false` for the old newest-N-batches selection.
 - Kinds listed in `additionalWorkflowPrefixes` are then collected separately (newest `numberOfWorkflows` per kind, skipping anything already collected), each with its own `temporal_activity_status_report_additional_<kind>.txt`. This runs even when the keyword pass finds nothing. With an ownerID and `fallbackToUnfilteredListing` on, each kind is also listed with its own `WorkflowId STARTS_WITH "<prefix>"` query (plus the date range) and matched on the owner token in the ID, because some runs never get the `OwnerId` search attribute (for example the FetchDeviceConfig prefetch, see `UPSTREAM_FETCHDEVICECONFIG_SEARCHATTRS.md`). Those listings are saved to `workflow_list_additional.txt`. If a prefix query fails, the unfiltered listing is used for that pass instead.
 - ZTF onboarding workflows are listed with a `WorkflowId STARTS_WITH` query for their prefix, falling back to a listing without it if the visibility store rejects the query.
 - For each workflow, the full event history is fetched once (`temporal workflow show -o json`) and parsed locally — no `jq`/`python3`/codec-server dependency on the remote host.

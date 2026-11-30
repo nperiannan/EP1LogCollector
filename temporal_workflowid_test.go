@@ -233,3 +233,131 @@ func TestBuildPrefixVisibilityQuery(t *testing.T) {
 		})
 	}
 }
+
+const testDeployRoot = "deploy-site-CP1-20260720-054850-own1029-cust5-ab12cd"
+
+func TestDeploymentRootAndRole(t *testing.T) {
+	cases := []struct{ id, root, role string }{
+		{testDeployRoot, testDeployRoot, "root"},
+		{testDeployRoot + "-batch-3", testDeployRoot, "batch"},
+		{testDeployRoot + "-child-2", testDeployRoot, "child"},
+		{testDeployRoot + "-child-2-batch-10", testDeployRoot, "batch"},
+		{"fetch-device-config-SB042317G-00200-own1029-cust5", "fetch-device-config-SB042317G-00200-own1029-cust5", "root"},
+	}
+	for _, c := range cases {
+		if got := deploymentRootID(c.id); got != c.root {
+			t.Errorf("deploymentRootID(%q) = %q, want %q", c.id, got, c.root)
+		}
+		if got := workflowRole(c.id); got != c.role {
+			t.Errorf("workflowRole(%q) = %q, want %q", c.id, got, c.role)
+		}
+	}
+}
+
+func TestIsDeploymentTreeMember(t *testing.T) {
+	cases := []struct {
+		id   string
+		want bool
+	}{
+		{testDeployRoot, true},
+		{testDeployRoot + "-child-1-batch-2", true},
+		{testDeployRoot + "-retry", false},         // not a child/batch suffix
+		{testDeployRoot + "-batch-1-retry", false}, // role segment not trailing
+		{"deploy-site-CP1-20260720-054850-own1029-cust5-ab12cdX-batch-1", false},
+	}
+	for _, c := range cases {
+		if got := isDeploymentTreeMember(testDeployRoot, c.id); got != c.want {
+			t.Errorf("isDeploymentTreeMember(%q) = %v, want %v", c.id, got, c.want)
+		}
+	}
+}
+
+func TestSelectDeploymentRootsAndOrder(t *testing.T) {
+	other := "deploy-device-SER1-20260720-060000-own1029-cust5-ff00ee"
+	ids := []string{
+		testDeployRoot + "-batch-10",
+		other + "-batch-1",
+		testDeployRoot + "-batch-2",
+		"deploy-profile-P1-20260719-000000-own1029-cust5-000000-batch-1",
+	}
+	if got, want := selectDeploymentRoots(ids, 2), []string{testDeployRoot, other}; !reflect.DeepEqual(got, want) {
+		t.Errorf("selectDeploymentRoots = %v, want %v", got, want)
+	}
+	tree := orderDeploymentTree(testDeployRoot, []string{
+		testDeployRoot + "-batch-10",
+		testDeployRoot + "-child-1-batch-1",
+		testDeployRoot + "-batch-2",
+		testDeployRoot,
+		testDeployRoot + "-batch-2", // duplicate
+		other + "-batch-1",
+		testDeployRoot + "-child-1",
+	})
+	want := []string{
+		testDeployRoot,
+		testDeployRoot + "-batch-2",
+		testDeployRoot + "-batch-10",
+		testDeployRoot + "-child-1",
+		testDeployRoot + "-child-1-batch-1",
+	}
+	if !reflect.DeepEqual(tree, want) {
+		t.Errorf("orderDeploymentTree =\n%v\nwant\n%v", tree, want)
+	}
+}
+
+func TestSelectAdditionalDeploymentTrees(t *testing.T) {
+	a := "auto-deploy-new-onboard-SER1-20260720-054850-own1029-cust5-aaaaaa"
+	b := "auto-deploy-new-onboard-SER2-20260719-054850-own1029-cust5-bbbbbb"
+	ids := []string{a + "-batch-2", b + "-batch-1", a, a + "-batch-1", "cp-reconcile-x", "cp-reconcile-y"}
+	prefixes := []string{"auto-deploy-new-onboard-", "cp-reconcile-"}
+	skip := map[string]bool{"cp-reconcile-x": true}
+
+	got := selectAdditionalDeploymentTrees(ids, prefixes, skip, 1)
+	want := []workflowKindSelection{
+		{Prefix: "auto-deploy-new-onboard-", IDs: []string{a, a + "-batch-1", a + "-batch-2"}},
+		{Prefix: "cp-reconcile-", IDs: []string{"cp-reconcile-y"}},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("selectAdditionalDeploymentTrees =\n%v\nwant\n%v", got, want)
+	}
+	// Kinds without trees select exactly what selectAdditionalWorkflowIDs does.
+	if got, want := selectAdditionalDeploymentTrees(ids, []string{"cp-reconcile-"}, nil, 2), selectAdditionalWorkflowIDs(ids, []string{"cp-reconcile-"}, nil, 2); !reflect.DeepEqual(got, want) {
+		t.Errorf("cp-reconcile selection = %v, want %v", got, want)
+	}
+}
+
+func TestCollectDeploymentTreeDefault(t *testing.T) {
+	for _, tc := range []struct {
+		yaml string
+		want bool
+	}{
+		{"enabled: true", true},
+		{"collectDeploymentTree: true", true},
+		{"collectDeploymentTree: false", false},
+	} {
+		var c TemporalWorkflowCollectionConfig
+		if err := yaml.Unmarshal([]byte(tc.yaml), &c); err != nil {
+			t.Fatal(err)
+		}
+		if got := c.deploymentTreeEnabled(); got != tc.want {
+			t.Errorf("%q: deploymentTreeEnabled() = %v, want %v", tc.yaml, got, tc.want)
+		}
+	}
+}
+func TestResolveExpectedActivities(t *testing.T) {
+	sets := map[string][]string{
+		"deploy-":           {"Generic"},
+		"deploy-site":       {"SiteAny"},
+		"deploy-site#batch": {"SiteBatch"},
+	}
+	cases := []struct{ id, key string }{
+		{testDeployRoot + "-batch-1", "deploy-site#batch"}, // role-qualified beats unqualified
+		{testDeployRoot, "deploy-site"},                    // longest unqualified prefix
+		{"deploy-device-SER1-own1-cust1-aaaaaa-batch-1", "deploy-"},
+		{"cp-reconcile-task1", ""},
+	}
+	for _, c := range cases {
+		if _, key := resolveExpectedActivities(c.id, sets); key != c.key {
+			t.Errorf("resolveExpectedActivities(%q) key = %q, want %q", c.id, key, c.key)
+		}
+	}
+}

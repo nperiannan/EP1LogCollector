@@ -282,7 +282,8 @@ logCollection:
   temporalWorkflowCollection:
     enabled: true
     workflowIdPrefix: ""                    # Filter by prefix or empty for all
-    numberOfWorkflows: 3                    # 1-20 recent workflows (applied AFTER workflowIdKeyword filtering below)
+    numberOfWorkflows: 3                    # 1-20 recent workflows (applied AFTER workflowIdKeyword filtering below);
+                                            # with collectDeploymentTree this counts deployments, not batches
     namespace: "configuration"              # Temporal namespace
     kubeNamespace: "common"                 # Kubernetes namespace where the temporal-admintools pod runs
     filterByOwnerID: true                   # Filter workflows by resolved ownerID via: temporal workflow list --query 'OwnerId="<ownerID>"'
@@ -326,6 +327,15 @@ logCollection:
     # carries an owner token at all, the newest workflows are used with a loud warning.
     # Also enables the per-kind ID-prefix listing for additionalWorkflowPrefixes (see above).
     fallbackToUnfilteredListing: true
+
+    # Collect each selected deployment's whole tree: the parent deploy workflow (which runs
+    # CreateAndPersistPendingIntent), any per-profile children (<parent>-child-<i>) and every
+    # sibling batch (<parent>[-child-<i>]-batch-<n>), not just the newest batch children.
+    # numberOfWorkflows then counts DEPLOYMENTS (also for the auto-deploy-* additional kinds).
+    # Members are found with: temporal workflow list --query 'WorkflowId STARTS_WITH "<parent>"'
+    # (no date bound, so a tree is never cut in half) and listed in Temporal/deployment_trees.txt.
+    # Ignored with --all-workflows. Remove the key or set false for the old per-batch selection.
+    collectDeploymentTree: true
 
     # Per-workflow-type activity lists. The key is matched against the start of the
     # workflow ID (longest match wins), e.g. "deploy-site" matches workflow ID
@@ -386,6 +396,48 @@ logCollection:
         - ALL
       uztna-cert-deploy:
         - ALL
+
+    # Activities that MUST appear in a workflow's history. Only these are reported as
+    # "never ran" (MISSING ACTIVITIES); optional activities that legitimately did not run
+    # (TPME skip, offline device, conflict block, no-change, rollback) are not.
+    # Keys: a workflow ID prefix, optionally qualified by role - "#batch" (<id>-batch-<n>),
+    # "#child" (<id>-child-<i>) or "#root" (anything else). A role-qualified key wins over an
+    # unqualified one; within each, the longest prefix wins. No match = nothing expected.
+    # Remove this whole block to restore the old behaviour (every configured
+    # workflowActivitySets entry that did not run is reported).
+    # Source: ProcessSingleBatchWorkflow -> processSingleBatch/processDevice/updateDeviceStatusAndReturn
+    # in PlatformServices 25.17 usecase/deployment_workflow.go - these run for every device/batch.
+    workflowExpectedActivities:
+      deploy-site#batch:
+        - ResetDeviceDeploymentSummary
+        - GetDeviceType
+        - UpdateDeviceDeploymentStatus
+        - SetDeviceDeploymentError
+        - UpdateSiteSummariesForBatch
+      deploy-device#batch:
+        - ResetDeviceDeploymentSummary
+        - GetDeviceType
+        - UpdateDeviceDeploymentStatus
+        - SetDeviceDeploymentError
+        - UpdateSiteSummariesForBatch
+      deploy-profile#batch:
+        - ResetDeviceDeploymentSummary
+        - GetDeviceType
+        - UpdateDeviceDeploymentStatus
+        - SetDeviceDeploymentError
+        - UpdateSiteSummariesForBatch
+      auto-deploy-new-onboard#batch:
+        - ResetDeviceDeploymentSummary
+        - GetDeviceType
+        - UpdateDeviceDeploymentStatus
+        - SetDeviceDeploymentError
+        - UpdateSiteSummariesForBatch
+      auto-deploy-reconnect#batch:
+        - ResetDeviceDeploymentSummary
+        - GetDeviceType
+        - UpdateDeviceDeploymentStatus
+        - SetDeviceDeploymentError
+        - UpdateSiteSummariesForBatch
   
   # ┌─── Temporal Schedules - Collect schedule information ────────────────┐
   # Note: Controlled by defaultEP1Logs setting (above)

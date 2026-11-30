@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -305,4 +307,159 @@ func stderrSuffix(stderr string) string {
 		return ""
 	}
 	return " | stderr: " + truncateText(strings.ReplaceAll(stderr, "\n", " "), 300)
+}
+
+// deploymentRoleSuffixRe matches the trailing role segment that workflowid.Child ("-child-<i>")
+// and workflowid.Batch ("-batch-<n>") append to their parent's ID in PlatformServices.
+var deploymentRoleSuffixRe = regexp.MustCompile(`-(batch|child)-\d+$`)
+
+// deploymentRootID strips every trailing -child-<i> / -batch-<n> segment, returning the ID of the
+// deployment workflow that started the tree. IDs that are not part of a tree are returned as-is.
+func deploymentRootID(id string) string {
+	for {
+		loc := deploymentRoleSuffixRe.FindStringIndex(id)
+		if loc == nil {
+			return id
+		}
+		id = id[:loc[0]]
+	}
+}
+
+// workflowRole reports "batch", "child" or "root" for a workflow ID.
+func workflowRole(id string) string {
+	if m := deploymentRoleSuffixRe.FindStringSubmatch(id); m != nil {
+		return m[1]
+	}
+	return "root"
+}
+
+// isDeploymentTreeMember reports whether id is root or one of its child/batch descendants.
+func isDeploymentTreeMember(root, id string) bool {
+	return id == root || (strings.HasPrefix(id, root+"-") && deploymentRootID(id) == root)
+}
+
+// selectDeploymentRoots returns up to n distinct deployment roots of ids, in first-seen
+// (newest-first) order.
+func selectDeploymentRoots(ids []string, n int) []string {
+	var roots []string
+	seen := make(map[string]bool)
+	for _, id := range ids {
+		if len(roots) >= n {
+			break
+		}
+		root := deploymentRootID(id)
+		if seen[root] {
+			continue
+		}
+		seen[root] = true
+		roots = append(roots, root)
+	}
+	return roots
+}
+
+// orderDeploymentTree returns the de-duplicated members of root's tree found in ids: the root
+// first, then children and batches in numeric order (batch-2 before batch-10).
+func orderDeploymentTree(root string, ids []string) []string {
+	var members []string
+	seen := make(map[string]bool)
+	for _, id := range ids {
+		if !seen[id] && isDeploymentTreeMember(root, id) {
+			seen[id] = true
+			members = append(members, id)
+		}
+	}
+	sort.SliceStable(members, func(i, j int) bool {
+		a := strings.Split(strings.Trim(strings.TrimPrefix(members[i], root), "-"), "-")
+		b := strings.Split(strings.Trim(strings.TrimPrefix(members[j], root), "-"), "-")
+		for k := 0; k < len(a) && k < len(b); k++ {
+			if a[k] == b[k] {
+				continue
+			}
+			ai, aErr := strconv.Atoi(a[k])
+			bi, bErr := strconv.Atoi(b[k])
+			if aErr == nil && bErr == nil {
+				return ai < bi
+			}
+			return a[k] < b[k]
+		}
+		return len(a) < len(b)
+	})
+	return members
+}
+
+type deploymentTree struct {
+	Root    string
+	Members []string
+}
+
+// capDeploymentTree keeps the root plus the first maxAllWorkflows-1 children/batches.
+func capDeploymentTree(members []string) ([]string, bool) {
+	if len(members) <= maxAllWorkflows {
+		return members, false
+	}
+	return members[:maxAllWorkflows], true
+}
+
+// selectAdditionalDeploymentTrees is selectAdditionalWorkflowIDs counting deployments instead of
+// workflows: for each prefix, the newest `limit` deployment roots not yet collected, each with
+// every member of its tree found in ids. Kinds without trees (cp-reconcile, fetch-device-config)
+// select exactly what selectAdditionalWorkflowIDs would.
+func selectAdditionalDeploymentTrees(ids, prefixes []string, alreadyCollected map[string]bool, limit int) []workflowKindSelection {
+	taken := make(map[string]bool)
+	var out []workflowKindSelection
+	for _, prefix := range prefixes {
+		sel := workflowKindSelection{Prefix: prefix}
+		var kindIDs []string
+		for _, id := range ids {
+			if strings.HasPrefix(id, prefix) && !alreadyCollected[id] && !taken[id] {
+				kindIDs = append(kindIDs, id)
+			}
+		}
+		for _, root := range selectDeploymentRoots(kindIDs, limit) {
+			members, _ := capDeploymentTree(orderDeploymentTree(root, kindIDs))
+			for _, m := range members {
+				taken[m] = true
+				sel.IDs = append(sel.IDs, m)
+			}
+		}
+		out = append(out, sel)
+	}
+	return out
+}
+
+func formatDeploymentTrees(trees []deploymentTree, collected time.Time) string {
+	var b strings.Builder
+	b.WriteString("# Deployment trees collected (root, then per-profile children and batches)\n")
+	fmt.Fprintf(&b, "# Collected: %s\n\n", collected.Format("2006-01-02 15:04:05"))
+	for _, t := range trees {
+		fmt.Fprintf(&b, "%s  (%d workflow(s))\n", t.Root, len(t.Members))
+		for _, m := range t.Members {
+			fmt.Fprintf(&b, "  [%s] %s\n", workflowRole(m), m)
+		}
+		b.WriteString("\n")
+	}
+	return b.String()
+}
+
+// resolveExpectedActivities finds the workflowExpectedActivities entry for a workflow. Keys are
+// a workflow ID prefix ("deploy-site") optionally qualified by role ("deploy-site#batch",
+// "#child" or "#root", see workflowRole), because a deployment's root and its batches share a
+// prefix but run different activities. A role-qualified match wins over an unqualified one;
+// within each, the longest prefix wins.
+func resolveExpectedActivities(workflowID string, sets map[string][]string) ([]string, string) {
+	role := workflowRole(workflowID)
+	bestKey, bestPrefixLen, bestQualified := "", -1, false
+	for key := range sets {
+		prefix, keyRole, qualified := strings.Cut(key, "#")
+		if prefix == "" || !strings.HasPrefix(workflowID, prefix) || (qualified && keyRole != role) {
+			continue
+		}
+		if (qualified && !bestQualified) || (qualified == bestQualified && len(prefix) > bestPrefixLen) {
+			bestKey, bestPrefixLen, bestQualified = key, len(prefix), qualified
+		}
+	}
+	if bestKey == "" {
+		return nil, ""
+	}
+	return sets[bestKey], bestKey
 }

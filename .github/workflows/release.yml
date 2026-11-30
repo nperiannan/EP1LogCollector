@@ -1,0 +1,146 @@
+# Builds every release binary on a Windows runner (so the Windows PE gets its VERSIONINFO +
+# manifest resource from goversioninfo) and publishes them as a GitHub release.
+#
+# Release:  git tag v2.8.3 && git push origin v2.8.3
+# Rebuild:  Actions > Release > Run workflow > tag: v2.8.3   (re-uploads assets, --clobber)
+#
+# The build number is build_number.txt at the tagged commit (bump it in the release commit).
+# Release notes come from .github/release-notes/<tag>.md (first line = title) when present.
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build and publish, e.g. v2.8.3"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Resolve tag and version
+        id: tag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $tag = if ($env:EVENT_NAME -eq 'workflow_dispatch') { $env:INPUT_TAG } else { $env:REF_NAME }
+          if ($tag -notmatch '^v(\d+\.\d+\.\d+)$') { throw "Tag '$tag' is not vMAJOR.MINOR.PATCH" }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "version=$($Matches[1])" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.tag.outputs.tag }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false # go.sum is not committed, so there is no cache key
+
+      - name: Check version and build number
+        id: meta
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          $pattern = 'appVersion\s*=\s*"' + [regex]::Escape($env:VERSION) + '"'
+          if (-not (Select-String -Path logcollector.go -Pattern $pattern -Quiet)) {
+            throw "appVersion in logcollector.go does not match tag version $env:VERSION"
+          }
+          $build = [int](Get-Content build_number.txt -Raw).Trim()
+          if ($build -le 0) { throw "build_number.txt must hold a positive build number" }
+          "build=$build" >> $env:GITHUB_OUTPUT
+          Write-Host "Version $env:VERSION, build $build"
+
+      - name: Check PowerShell scripts are ASCII-only
+        run: |
+          $bad = Get-ChildItem -Filter *.ps1 | Where-Object { [System.IO.File]::ReadAllBytes($_.FullName) | Where-Object { $_ -gt 127 } | Select-Object -First 1 }
+          if ($bad) { throw "Non-ASCII bytes in: $($bad.Name -join ', ') (breaks Windows PowerShell 5.1 parsing)" }
+
+      - name: Check PowerShell scripts parse under Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          $failed = $false
+          foreach ($f in Get-ChildItem -Filter *.ps1) {
+            try { $null = Get-Command $f.FullName -Syntax -ErrorAction Stop; Write-Host "OK   $($f.Name)" }
+            catch { $failed = $true; Write-Host "FAIL $($f.Name): $_" }
+          }
+          if ($failed) { exit 1 }
+
+      - name: Vet and test
+        env:
+          GOFLAGS: -mod=mod # records go.sum checksums (verified against sum.golang.org)
+        run: |
+          go vet ./...
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          go test ./...
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Install goversioninfo
+        run: go install github.com/josephspurrier/goversioninfo/cmd/goversioninfo@v1.7.0
+
+      - name: Build all platforms
+        env:
+          GOFLAGS: -mod=mod
+          VERSION: ${{ steps.tag.outputs.version }}
+          BUILD: ${{ steps.meta.outputs.build }}
+        run: ./build-all.ps1 -Version $env:VERSION -BuildNumber ([int]$env:BUILD)
+
+      - name: Verify Windows binary
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+          BUILD: ${{ steps.meta.outputs.build }}
+        run: |
+          $exe = "release/logcollector-windows-amd64.exe"
+          $info = (Get-Item $exe).VersionInfo
+          $expected = "$env:VERSION.$env:BUILD"
+          Write-Host "FileVersion=$($info.FileVersion) ProductName=$($info.ProductName) Company=$($info.CompanyName)"
+          if ($info.FileVersion -ne $expected) { throw "VERSIONINFO FileVersion '$($info.FileVersion)' != '$expected' (resource not embedded?)" }
+          $out = & $exe -v
+          Write-Host $out
+          if ($out -notmatch [regex]::Escape("version $env:VERSION (build $env:BUILD)")) { throw "Unexpected -v output: $out" }
+
+      - name: Collect release assets
+        run: |
+          Copy-Item config.yaml release/config.yaml
+          $lines = Get-ChildItem release -File | Sort-Object Name | ForEach-Object {
+            "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name
+          }
+          Set-Content -Path release/SHA256SUMS.txt -Value $lines -Encoding ascii
+          Get-Content release/SHA256SUMS.txt
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          $assets = Get-ChildItem release -File | ForEach-Object { $_.FullName }
+          gh release view $env:TAG *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:TAG @assets --clobber
+          } else {
+            $notesFile = ".github/release-notes/$($env:TAG).md"
+            if (Test-Path $notesFile) {
+              $lines = Get-Content $notesFile
+              $title = "$($env:TAG) - " + ($lines[0] -replace '^#\s*', '')
+              $lines | Select-Object -Skip 1 | Set-Content release-notes-body.md -Encoding utf8
+              gh release create $env:TAG @assets --title $title --notes-file release-notes-body.md --verify-tag
+            } else {
+              gh release create $env:TAG @assets --title $env:TAG --generate-notes --verify-tag
+            }
+          }
+          if ($LASTEXITCODE -ne 0) { exit 1 }

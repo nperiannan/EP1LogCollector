@@ -8,7 +8,7 @@
 # ┌─────────────────────────────────────────────────────────────────────────┐
 # │  ESSENTIALS - Change these values                                       │
 # └─────────────────────────────────────────────────────────────────────────┘
-configVersion: "2.8.2"  # LogCollector release this config was written/tested against (see appVersion in logcollector.go). Informational only - not validated at runtime.
+configVersion: "2.8.3"  # LogCollector release this config was written/tested against (see appVersion in logcollector.go). Informational only - not validated at runtime.
 username: nperiannan  # Enter your corp username (e.g. "nperiannan") ( Mandatory )
 environment: dl2r1                              # Target environment (e.g. dl2r1, g2r1, ws3r1, etc.) ( Mandatory )
 env_login_id: "{username}@extremenetworks.com"  # XIQ login email — auto-resolves ownerID from accountdb (overrides static ownerID)
@@ -290,17 +290,42 @@ logCollection:
     # Generic substring filter on the workflow ID (case-insensitive) — set this to whatever
     # keyword distinguishes the workflows you care about; it does not have to be "batch".
     # Example: batches of the same logical run often produce both a "parent" workflow ID
-    # and one or more "-batch-N" child workflow IDs, e.g.:
-    #   deploy-site-CP1-20260720-054850-usr1007-f82a9e            <- parent (excluded below)
-    #   deploy-site-CP1-20260720-054850-usr1007-f82a9e-batch-1    <- batch child (kept, contains "batch")
+    # and one or more "-batch-N" child workflow IDs, e.g. (PlatformServices 25.16+ format):
+    #   deploy-site-CP1-20260720-054850-own1029-cust5-f82a9e            <- parent (excluded below)
+    #   deploy-site-CP1-20260720-054850-own1029-cust5-f82a9e-batch-1    <- batch child (kept, contains "batch")
+    # (older releases used "...-054850-usr1007-f82a9e" instead of "...-own1029-cust5-...")
     # By default only workflow IDs containing this keyword are kept; numberOfWorkflows
     # above then picks the most recent N *matching* workflows. Set to "" to disable this
     # filter and include every workflow (matching workflowIdPrefix/ownerID as before).
+    # The --all-workflows CLI flag ignores this keyword and numberOfWorkflows for one run.
     workflowIdKeyword: "batch"
+
+    # Workflow kinds that never contain workflowIdKeyword ("batch"), collected in their own
+    # pass: the newest numberOfWorkflows of EACH kind, skipping anything already collected.
+    # Each kind gets its own temporal_activity_status_report_additional_<kind>.txt.
+    # Remove this key to use these defaults; set to [] to turn the extra pass off.
+    additionalWorkflowPrefixes:
+      - "cp-reconcile-"
+      - "fetch-device-config-"
+      - "uztna-cert-deploy-"
+      - "auto-deploy-new-onboard-"
+      - "auto-deploy-reconnect-"
+
+    # Only collect workflows started within this window (server-side StartTime query, applied
+    # to the ZTF onboarding listing too). YYYY-MM-DD is a UTC calendar day and endDate includes
+    # that whole day; RFC3339 (e.g. "2026-11-16T08:00:00+05:30") gives exact bounds.
+    # Empty = no bound. Override per run with --workflow-start-date / --workflow-end-date.
+    startDate: ""
+    endDate: ""
+
+    # When the OwnerId query returns nothing (or fails), list without the owner query and keep
+    # only workflows whose ID carries the ownerID ("-own<ownerID>-cust..."). If no listed ID
+    # carries an owner token at all, the newest workflows are used with a loud warning.
+    fallbackToUnfilteredListing: true
 
     # Per-workflow-type activity lists. The key is matched against the start of the
     # workflow ID (longest match wins), e.g. "deploy-site" matches workflow ID
-    # "deploy-site-CP1-20260720-054850-usr1007-f82a9e-batch-1". For each activity
+    # "deploy-site-CP1-20260720-054850-own1029-cust5-f82a9e-batch-1". For each activity
     # listed, separate {Activity}_input.txt / {Activity}_output.txt / {Activity}_status.txt
     # files are collected (if an activity ran more than once in the workflow — e.g. a
     # retried/rolled-back ProvisionConfiguration — each occurrence gets its own file set
@@ -352,20 +377,39 @@ logCollection:
 
       ztf-onboard:
         - ALL
+
+      # Workflow kinds introduced with the PlatformServices 25.16 ID format. Their activity
+      # names are not catalogued yet, so every discovered activity is collected; narrow these
+      # down later if the per-activity files get noisy.
+      deploy-profile:
+        - ALL
+      auto-deploy-new-onboard:
+        - ALL
+      auto-deploy-reconnect:
+        - ALL
+      cp-reconcile:
+        - ALL
+      fetch-device-config:
+        - ALL
+      uztna-cert-deploy:
+        - ALL
   
   # ┌─── Temporal Schedules - Collect schedule information ────────────────┐
   # Note: Controlled by defaultEP1Logs setting (above)
+  # Schedule IDs look like schedule-site-CP1-20260720-054850-own1029-cust5-abc123 (25.16+).
   temporalScheduleCollection:
     enabled: true
     numberOfSchedules: 3
     namespace: "configuration"
+    filterByOwnerID: true                # Keep only schedules whose ID carries the resolved ownerID; if no
+                                          # schedule ID carries an owner token (older releases), all are kept
 
   # ┌─── ZTF Onboarding Workflows - Collect zero-touch onboarding data ─────┐
   # Note: Controlled by defaultEP1Logs setting (above)
-  # ZTF onboarding workflow IDs look like: ztf-onboard-<serial>-<ownerID>-<hash>, e.g.
-  #   ztf-onboard-JA142040G-00471-1029-2817cb
-  #               └────serial───┘ │   └hash
-  #                             ownerID
+  # ZTF onboarding workflow IDs (PlatformServices 25.16+):
+  #   ztf-onboard-JA142040G-00471-20260720-054850-own1029-cust5-2817cb
+  #               └────serial───┘ └──timestamp──┘ └owner┘ └cust┘ └hash
+  # Older releases: ztf-onboard-JA142040G-00471-1029-2817cb  (serial, ownerID, hash)
   # Note the serial number itself may contain dashes, so matching is done on the
   # dash-bounded substring "-<serial>-" rather than splitting the ID by position.
   ztfOnboardWorkflowCollection:
@@ -377,7 +421,8 @@ logCollection:
                                           # recent N matching workflows (1-20)
     namespace: "configuration"           # Temporal namespace
     kubeNamespace: "common"              # Kubernetes namespace where the temporal-admintools pod runs
-    filterByOwnerID: true                # Filter workflows by resolved ownerID, same as temporalWorkflowCollection above
+    filterByOwnerID: true                # Keep only workflows whose ID carries the resolved ownerID (falls back
+                                          # to a server-side OwnerId query when no ID matches)
     # Activities are collected via workflowActivitySets above (longest-prefix match on workflow
     # ID) — see the "ztf-onboard: [ALL]" entry there, which collects every discovered activity.
 

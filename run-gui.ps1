@@ -1,4 +1,4 @@
-# run-gui.ps1 — Launch LogCollector in GUI (web) mode with an optional custom port
+# run-gui.ps1 - Launch LogCollector in GUI (web) mode with an optional custom port
 #
 # Usage:
 #   .\run-gui.ps1                       # GUI on default port 9090

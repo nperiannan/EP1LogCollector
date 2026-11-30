@@ -1,11 +1,11 @@
-# build.ps1 — Build logcollector with auto-incrementing build number
+# build.ps1 - Build logcollector with auto-incrementing build number
 # Usage: .\build.ps1 [-Version "1.0.0"] [-Output "logcollector.exe"]
 #
 # Each run increments the build number in build_number.txt and injects
 # version, build number, and build date via Go's -ldflags.
 
 param(
-    [string]$Version = "2.8.2",
+    [string]$Version = "2.8.3",
     [string]$Output = "logcollector.exe"
 )
 

@@ -4,9 +4,9 @@ A command-line tool to collect logs, system info, and application versions from 
 
 **Documentation:** [README.md](README.md)
 
-## Latest Release: v2.1.3
+## Latest Release: v2.8.3
 
-**Download cross-platform binaries from:** [GitHub Releases](https://github.com/nperiannan/EP1LogCollector/releases/tag/v2.1.3)
+**Download cross-platform binaries from:** [GitHub Releases](https://github.com/nperiannan/EP1LogCollector/releases/tag/v2.8.3)
 
 | Platform | Binary |
 |----------|--------|
@@ -464,7 +464,8 @@ C:/Logs/20260219_143025/
 
 **Temporal Workflows** (`temporalWorkflowCollection.enabled`):
 - Collects workflow details (input/output/history)
-- Configurable workflow count and time duration
+- Configurable workflow count, ID keyword and start-date window
+- Also collects kinds the keyword never matches (`cp-reconcile`, `fetch-device-config`, ...)
 - Separate files per workflow
 
 **Temporal Schedules** (`temporalScheduleCollection.enabled`):
@@ -647,9 +648,17 @@ Files are saved to: `<archive>/PodFiles/<namespace>/<pod-name>/<files>`
 ```yaml
 temporalWorkflowCollection:
   enabled: true
-  numberOfWorkflows: 10          # Collect last 10 workflows
-  timeDuration: "24h"            # From last 24 hours
-  namespace: "default"           # Temporal namespace
+  numberOfWorkflows: 10          # Collect last 10 matching workflows (max 20)
+  namespace: "configuration"     # Temporal namespace
+  workflowIdKeyword: "batch"     # Only IDs containing this substring ("" = all)
+  startDate: "2026-11-16"        # Only workflows started on/after this UTC day ("" = no bound)
+  endDate: ""                    # Only workflows started on/before this UTC day ("" = no bound)
+```
+
+One-off overrides from the command line:
+```bash
+./logcollector --all --all-activities                          # everything + every Temporal activity
+./logcollector --temporal --all-workflows --workflow-start-date 2026-11-16 --workflow-end-date 2026-11-16
 ```
 
 ### Custom System Commands

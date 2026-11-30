@@ -176,10 +176,21 @@ Reads `config.yaml` and runs whichever sections have `enabled: true`:
 | `--version` | App version info only | Yes |
 | `--database` | Database queries only | Yes |
 | `--device-logs` | Network device logs only | **No** |
-| `--temporal` | Temporal workflow + schedule data only (nothing else). Workflow count/selection (`numberOfWorkflows`, `workflowIdKeyword`, `workflowIdPrefix`, `filterByOwnerID`) always comes from config.yaml, with or without `--all`. Add `--all` to force collecting ALL activities for every workflow, ignoring `workflowActivitySets`; without `--all`, activities follow `workflowActivitySets` from config.yaml | Yes |
+| `--temporal` | Temporal workflow + schedule data only (nothing else), then analysis. Selection comes from config.yaml (`numberOfWorkflows`, `workflowIdKeyword`, `workflowIdPrefix`, `filterByOwnerID`, `startDate`/`endDate`) unless overridden by the Temporal modifiers below. `--temporal --all` is kept as an alias for `--temporal --all-activities` | Yes |
 | `--analyze <path>` | Analyze local log files/directory | **No** |
 | `--analyze-ai <path>` | AI root-cause analysis (launches GUI on the AI Analysis page) | **No** |
 | `--gui` | Launch web-based GUI control panel (use `--gui-port` for a custom port) | **No** |
+
+### Temporal Modifiers
+
+These are not modes: combine them with `--all`, `--logs-only`, `--temporal`, or config mode.
+
+| Flag | Effect |
+|---|---|
+| `--all-activities` | Per-activity input/output/status files for **every** activity of each workflow (ignores `workflowActivitySets`) |
+| `--all-workflows` | Ignore `workflowIdKeyword` and `numberOfWorkflows`; collect every matching workflow (owner/date filters still apply), up to 200 per pass |
+| `--workflow-start-date <d>` | Only workflows started on/after `<d>` (`YYYY-MM-DD` as a UTC day, or RFC3339) |
+| `--workflow-end-date <d>` | Only workflows started on/before `<d>` (`YYYY-MM-DD` includes the whole UTC day; RFC3339 is exclusive) |
 
 ### Common Flag Combinations
 
@@ -197,7 +208,13 @@ Reads `config.yaml` and runs whichever sections have `enabled: true`:
 ./logcollector --temporal
 
 # Temporal only, but collect ALL activities for every workflow (ignores workflowActivitySets)
-./logcollector --temporal --all
+./logcollector --temporal --all-activities        # '--temporal --all' still works
+
+# Everything (logs, devices, database, ...) AND every Temporal activity, in one run
+./logcollector --all --all-activities
+
+# Temporal only: every workflow started on 16 Nov 2026 (UTC), all activities
+./logcollector --temporal --all-workflows --all-activities --workflow-start-date 2026-11-16 --workflow-end-date 2026-11-16
 
 # Custom output directory
 ./logcollector --all --outdir C:\MyLogs
@@ -532,6 +549,14 @@ Automatic error detection and severity classification across collected logs. Gen
     filterByOwnerID: true                    # Filter workflows by resolved ownerID
     workflowIdKeyword: "batch"               # Only keep workflow IDs containing this substring; "" = no filtering
 
+    # Kinds that never contain "batch" get their own pass (newest numberOfWorkflows of each).
+    # Remove the key to use these defaults; [] turns the pass off.
+    additionalWorkflowPrefixes: ["cp-reconcile-", "fetch-device-config-", "uztna-cert-deploy-",
+                                 "auto-deploy-new-onboard-", "auto-deploy-reconnect-"]
+    startDate: ""                            # Only workflows started on/after (YYYY-MM-DD UTC, or RFC3339)
+    endDate: ""                              # Only workflows started on/before (YYYY-MM-DD = whole UTC day)
+    fallbackToUnfilteredListing: true        # If the OwnerId query finds nothing, match the owner from the ID
+
     # Per-workflow-type activity lists, keyed by workflow ID prefix (longest match wins).
     # Each activity gets its own {Activity}_input.txt / {Activity}_output.txt / {Activity}_status.txt file.
     workflowActivitySets:
@@ -543,15 +568,42 @@ Automatic error detection and severity classification across collected logs. Gen
         - GetConfiguration
         - ProvisionConfiguration
         - UpdateDeviceDeploymentStatus
+      cp-reconcile:
+        - ALL                                # "ALL" = every activity discovered in the history
 ```
 
+**Workflow ID formats.** PlatformServices 25.16 moved every workflow and schedule ID to one grammar,
+`<kind>-<subject>-[<timestamp>-]own<ownerID>-cust<customerID>[-<suffix>]`. Both it and the older format are understood:
+
+| Kind | 25.16+ example | Older example |
+|---|---|---|
+| deploy (`deploy-site`/`-device`/`-profile`) | `deploy-site-CP1-20260720-054850-own1029-cust5-f82a9e-batch-1` | `deploy-site-CP1-20260720-054850-usr1007-f82a9e-batch-1` |
+| `ztf-onboard` | `ztf-onboard-JA142040G-00471-20260720-054850-own1029-cust5-2817cb` | `ztf-onboard-JA142040G-00471-1029-2817cb` |
+| `schedule` | `schedule-site-CP1-20260720-054850-own1029-cust5-abc123` | |
+| `fetch-device-config` | `fetch-device-config-JA142040G-00471-own1029-cust5` (no timestamp) | |
+| `cp-reconcile`, `uztna-cert-deploy`, `auto-deploy-new-onboard`, `auto-deploy-reconnect` | same shape as deploy | |
+
+The owner is matched on the labelled `-own<ownerID>-cust<customerID>` token, so a customer ID or a timestamp that happens to equal the owner ID can never match. The bare `-<ownerID>-` match is only used for IDs that carry no labelled token (older ZTF IDs).
+
 **How it works:**
-- Workflows matching `workflowIdPrefix` are listed via `temporal workflow list` and saved to `workflow_list.txt`.
+- Workflows are listed via `temporal workflow list` (with `--query 'OwnerId="<ownerID>"'` when `filterByOwnerID` is on, plus `StartTime` bounds when a date range is set) and saved to `workflow_list.txt`, including the exact query and anything the CLI printed on stderr, so a rejected query no longer looks like an empty result.
+- If the owner-filtered listing is empty or fails and `fallbackToUnfilteredListing` is on (the default), the listing is repeated without the owner query and only workflows whose ID carries the ownerID are kept. If none of the listed IDs carry an owner token at all, the newest workflows are used with a prominent `OWNER NOT VERIFIED` warning.
 - If `workflowIdKeyword` is set (default `"batch"`), only workflow IDs containing that substring (case-insensitive) are kept — e.g. `deploy-site-CP1-...-batch-1` is kept while its non-batch parent `deploy-site-CP1-...` is excluded. This is a generic substring filter, not limited to the word "batch" — set it to whatever distinguishes the workflows you care about. This filter runs before `numberOfWorkflows` is applied, so you still get the most recent N *matching* workflows. Set `workflowIdKeyword: ""` to disable and include every workflow.
+- Kinds listed in `additionalWorkflowPrefixes` are then collected separately (newest `numberOfWorkflows` per kind, skipping anything already collected), each with its own `temporal_activity_status_report_additional_<kind>.txt`. This runs even when the keyword pass finds nothing. If a kind is missing from the owner-filtered listing (it may lack the `OwnerId` search attribute), it is looked up in the unfiltered listing by its owner token.
 - For each workflow, the full event history is fetched once (`temporal workflow show -o json`) and parsed locally — no `jq`/`python3`/codec-server dependency on the remote host.
 - The workflow ID is matched against the `workflowActivitySets` keys (longest prefix wins) to determine which activities to collect. If no key matches, all activities discovered in the history are collected instead.
 - Each matched activity produces `{Activity}_input.txt`, `{Activity}_output.txt`, and `{Activity}_status.txt` under `<workflowID>_activities/` (Payload data is base64-decoded and zlib-inflated automatically).
 - An overview file (`<workflowID>.txt`) and detailed event history (`<workflowID>_detailed.txt`) are also saved per workflow.
+
+**Per-run overrides (CLI):**
+
+| Flag | Effect |
+|---|---|
+| `--all-activities` | Per-activity files for every activity of every workflow (ignores `workflowActivitySets`). `--temporal --all` is kept as an alias for `--temporal --all-activities` |
+| `--all-workflows` | Ignore `workflowIdKeyword` and `numberOfWorkflows`; collect every matching workflow (owner/date filters still apply), up to 200 per pass |
+| `--workflow-start-date`, `--workflow-end-date` | Override `startDate`/`endDate` for one run |
+
+These combine with `--all`, `--logs-only`, `--temporal` and config mode, e.g. `--all --all-activities` collects everything **and** every Temporal activity in a single run.
 
 ### Temporal Schedules
 
@@ -561,7 +613,14 @@ Automatic error detection and severity classification across collected logs. Gen
     enabled: true
     numberOfSchedules: 5
     namespace: "configuration"
+    filterByOwnerID: true          # Keep only schedules whose ID carries the resolved ownerID
 ```
+
+With `filterByOwnerID`, only schedules whose ID carries `-own<ownerID>-cust...` are kept. If no schedule ID in the listing carries an owner token (schedules created before PlatformServices 25.16), the filter is skipped with a warning and the newest schedules are collected as before.
+
+### ZTF Onboarding Workflows
+
+ZTF onboarding workflows (`ztfOnboardWorkflowCollection`) are matched to the owner from the workflow ID (both formats above). If no ID matches, a server-side `OwnerId` query is tried before giving up, and `no_ztf_onboard_workflows_found.txt` lists the newest ZTF IDs found with the owner token each one carries, so a mismatch is easy to spot. With `--all-workflows` (and no `serialNumbers`), up to 200 are collected instead of `numberOfWorkflows`.
 
 ### Pod File Collection
 
@@ -1004,7 +1063,11 @@ export JIRA_API_TOKEN="atatt3xFfGF0abc123..."
 | `--version` | | Collect only app version info |
 | `--device-logs` | | Collect only network device logs |
 | `--database` | | Collect only database query results |
-| `--temporal` | | Collect only Temporal workflow + schedule data. Workflow count/selection always follows config.yaml (`numberOfWorkflows`, `workflowIdKeyword`, etc.) regardless of `--all`. Add `--all` to force ALL activities (ignores `workflowActivitySets`) |
+| `--temporal` | | Collect only Temporal workflow + schedule data, then analyze it. `--temporal --all` = `--temporal --all-activities` |
+| `--all-activities` | | Temporal modifier: per-activity files for every activity (ignores `workflowActivitySets`) |
+| `--all-workflows` | | Temporal modifier: ignore `workflowIdKeyword`/`numberOfWorkflows` (up to 200 per pass) |
+| `--workflow-start-date` | config | Temporal modifier: only workflows started on/after this date (`YYYY-MM-DD` UTC or RFC3339) |
+| `--workflow-end-date` | config | Temporal modifier: only workflows started on/before this date (`YYYY-MM-DD` UTC or RFC3339) |
 | `--analyze` | | Analyze local log files/directory (no SSH required) |
 | `--time-duration` | config | Time window for logs (`15m`, `1h`, `2h`, `0` to disable) |
 | `--jira` | | JIRA issue ID(s) to attach results to (e.g., `XCP-12345` or `XCP-1234,XCP-2345`) |
@@ -1066,17 +1129,27 @@ C:\Logs\20260220_143500\
 
 ## Build from Source
 
+### Official Releases (GitHub Actions)
+
+Release binaries are built by [.github/workflows/release.yml](.github/workflows/release.yml) on a Windows runner, so the Windows `.exe` always gets its version resource and manifest (see `generate-winres.ps1`). To cut a release:
+
+1. Bump `appVersion` in `logcollector.go`, the default `-Version` in the build scripts, `build_number.txt`, and optionally add `.github/release-notes/v<version>.md` (first line = title).
+2. Commit, then push a tag: `git tag v2.8.3 && git push origin v2.8.3`.
+
+The workflow checks the tag against `appVersion`, checks the PowerShell scripts parse under Windows PowerShell 5.1, runs `go vet`/`go test`, runs `build-all.ps1 -Version <tag> -BuildNumber <build_number.txt>`, verifies the `.exe` FileVersion, and publishes the binaries, `config.yaml` and `SHA256SUMS.txt` as a GitHub release. To rebuild an existing tag, run the workflow manually (Actions > Release > Run workflow).
+
 ### Quick Build (Recommended)
 
 ```powershell
 .\build-all.ps1
 ```
 
-This builds all 4 platforms and places binaries in the `release/` directory:
+This builds 8 binaries (4 CLI + 4 GUI) and places them in the `release/` directory:
 - `logcollector-windows-amd64.exe`
 - `logcollector-linux-amd64`
 - `logcollector-darwin-amd64`
 - `logcollector-darwin-arm64`
+- `logcollector-gui-*` variants of the same (on Windows the GUI build hides the console window)
 
 ### Build for Current Platform Only
 
@@ -1121,15 +1194,19 @@ $env:GOOS="darwin"; $env:GOARCH="arm64"; go build -o release/logcollector-darwin
 ### Build Script Details
 
 The `build-all.ps1` script:
-- Increments build number automatically (stored in `build_number.txt`)
-- Builds for 4 platforms (Windows, Linux, macOS Intel, macOS ARM)
+- Increments build number automatically (stored in `build_number.txt`), or uses `-BuildNumber` exactly when given
+- Builds for 4 platforms (Windows, Linux, macOS Intel, macOS ARM), CLI and GUI variants
 - Embeds version info and build date into the binary
+- Embeds the Windows VERSIONINFO/manifest resource when `goversioninfo` is installed (`go install github.com/josephspurrier/goversioninfo/cmd/goversioninfo@v1.7.0`)
 - Places binaries in the `release/` directory
 - Reports build summary with file sizes
 
+The scripts are kept ASCII-only so they also run under Windows PowerShell 5.1.
+
 ```powershell
-.\build-all.ps1                    # Uses default version from script
-.\build-all.ps1 -Version "1.4.0"  # Override version
+.\build-all.ps1                                   # Uses default version from script
+.\build-all.ps1 -Version "1.4.0"                  # Override version
+.\build-all.ps1 -Version "2.8.3" -BuildNumber 73  # Exact build number (what CI does)
 ```
 
 ### Troubleshooting Build Errors

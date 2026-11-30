@@ -31,7 +31,11 @@ $syso = Join-Path $PSScriptRoot "resource_windows_amd64.syso"
 
 Push-Location $PSScriptRoot
 try {
+    # The .syso is linked into windows/amd64 only, so force an amd64 COFF object. goversioninfo
+    # otherwise follows the host (v1.7+) or defaults to 386 (older), and the Go linker rejects a
+    # 386 object in an amd64 build ("unknown relocation type 7").
     & $gvi `
+        -64 -arm=false `
         -o $syso `
         -manifest (Join-Path $PSScriptRoot "logcollector.exe.manifest") `
         -ver-major $major -ver-minor $minor -ver-patch $patch -ver-build $build `

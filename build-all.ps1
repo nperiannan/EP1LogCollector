@@ -1,21 +1,32 @@
 # build-all.ps1 - Build logcollector for all platforms
-# Usage: .\build-all.ps1 [-Version "2.8.1"]
+# Usage: .\build-all.ps1 [-Version "2.8.3"] [-BuildNumber 73]
+#
+# Without -BuildNumber the build number in build_number.txt is incremented (local builds).
+# With -BuildNumber that exact number is used and written back (release CI builds).
+#
+# Keep this file ASCII-only: Windows PowerShell 5.1 reads BOM-less scripts as cp1252, where
+# UTF-8 glyphs such as a check mark turn into smart quotes and break parsing.
 
 param(
-    [string]$Version = "2.8.2"
+    [string]$Version = "2.8.3",
+    [int]$BuildNumber = 0
 )
 
 $ErrorActionPreference = "Stop"
 
 $buildNumberFile = Join-Path $PSScriptRoot "build_number.txt"
 
-# Read and increment build number
-if (Test-Path $buildNumberFile) {
-    $buildNum = [int](Get-Content $buildNumberFile -Raw).Trim()
+if ($BuildNumber -gt 0) {
+    $buildNum = $BuildNumber
 } else {
-    $buildNum = 0
+    # Read and increment build number
+    if (Test-Path $buildNumberFile) {
+        $buildNum = [int](Get-Content $buildNumberFile -Raw).Trim()
+    } else {
+        $buildNum = 0
+    }
+    $buildNum++
 }
-$buildNum++
 Set-Content -Path $buildNumberFile -Value $buildNum -NoNewline
 
 # Build date
@@ -43,12 +54,12 @@ Write-Host ("=" * 70) -ForegroundColor Cyan
 # console window via -H=windowsgui; other platforms reuse the same binary under
 # a -gui name for a consistent download set).
 $platforms = @(
-    # ── CLI builds ──
+    # -- CLI builds --
     @{OS="windows"; Arch="amd64"; Output="logcollector-windows-amd64.exe"; Name="Windows (x64)"; Extra=""},
     @{OS="linux"; Arch="amd64"; Output="logcollector-linux-amd64"; Name="Linux (x64)"; Extra=""},
     @{OS="darwin"; Arch="amd64"; Output="logcollector-darwin-amd64"; Name="macOS (Intel)"; Extra=""},
     @{OS="darwin"; Arch="arm64"; Output="logcollector-darwin-arm64"; Name="macOS (Apple Silicon)"; Extra=""},
-    # ── GUI builds ──
+    # -- GUI builds --
     @{OS="windows"; Arch="amd64"; Output="logcollector-gui-windows-amd64.exe"; Name="Windows (x64) GUI"; Extra="-H=windowsgui"},
     @{OS="linux"; Arch="amd64"; Output="logcollector-gui-linux-amd64"; Name="Linux (x64) GUI"; Extra=""},
     @{OS="darwin"; Arch="amd64"; Output="logcollector-gui-darwin-amd64"; Name="macOS (Intel) GUI"; Extra=""},
@@ -78,15 +89,15 @@ foreach ($platform in $platforms) {
         
         if ($LASTEXITCODE -eq 0) {
             $fileSize = (Get-Item $outputPath).Length / 1MB
-            Write-Host "  ✓ Success! Size: $($fileSize.ToString('N2')) MB" -ForegroundColor Green
+            Write-Host "  [OK] Success! Size: $($fileSize.ToString('N2')) MB" -ForegroundColor Green
             $successCount++
         } else {
-            Write-Host "  ✗ Build FAILED" -ForegroundColor Red
+            Write-Host "  [FAIL] Build FAILED" -ForegroundColor Red
             Write-Host "  Error: $output" -ForegroundColor Red
             $failedBuilds += $platform.Name
         }
     } catch {
-        Write-Host "  ✗ Build FAILED with exception" -ForegroundColor Red
+        Write-Host "  [FAIL] Build FAILED with exception" -ForegroundColor Red
         Write-Host "  Error: $_" -ForegroundColor Red
         $failedBuilds += $platform.Name
     }

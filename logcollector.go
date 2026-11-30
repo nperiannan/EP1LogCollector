@@ -16,6 +16,7 @@ import (
 	"html/template"
 	"io"
 	"io/ioutil"
+	"math"
 	"mime/multipart"
 	"net"
 	"net/http"
@@ -40,7 +41,7 @@ import (
 
 // Build-time version information injected via -ldflags
 var (
-	appVersion  = "2.8.2"   // Semantic version (set via -ldflags)
+	appVersion  = "2.8.3"   // Semantic version (set via -ldflags)
 	buildNumber = "dev"     // Auto-incrementing build number (set via -ldflags)
 	buildDate   = "unknown" // Build timestamp (set via -ldflags)
 )
@@ -560,11 +561,15 @@ type PodFileCollection struct {
 	MatchPodName bool     `yaml:"matchPodName"` // Only collect files where filename starts with pod name
 }
 
-// ZtfOnboardWorkflowConfig configures collection of ZTF (Zero-Touch onboarding) Temporal workflows,
-// whose workflow IDs follow the shape: ztf-onboard-<serial>-<ownerID>-<hash>, e.g.
-// "ztf-onboard-JA142040G-00471-1029-2817cb" (serial "JA142040G-00471", ownerID "1029").
+// ZtfOnboardWorkflowConfig configures collection of ZTF (Zero-Touch onboarding) Temporal workflows.
+// Workflow IDs come in two shapes (serial "JA142040G-00471", ownerID "1029"):
+//
+//	PlatformServices 25.16+: ztf-onboard-JA142040G-00471-20260720-054850-own1029-cust5-2817cb
+//	older releases:          ztf-onboard-JA142040G-00471-1029-2817cb
+//
 // Note the serial number itself may contain dashes, so it cannot be split out positionally —
-// matching is done via a "-<serial>-" substring search instead (see filterWorkflowIDsBySerialNumbers).
+// matching is done via a "-<serial>-" substring search instead (see filterWorkflowIDsBySerialNumbers),
+// and the owner is matched by workflowIDMatchesOwner, which understands both shapes.
 type ZtfOnboardWorkflowConfig struct {
 	Enabled           bool   `yaml:"enabled"`           // Enable ZTF onboarding workflow collection
 	WorkflowIdPrefix  string `yaml:"workflowIdPrefix"`  // Workflow ID prefix (default: "ztf-onboard-")
@@ -572,8 +577,65 @@ type ZtfOnboardWorkflowConfig struct {
 	NumberOfWorkflows int    `yaml:"numberOfWorkflows"` // Used only when serialNumbers is empty — collects the most recent N matching workflows (1-20)
 	Namespace         string `yaml:"namespace"`         // Temporal namespace (default: configuration)
 	KubeNamespace     string `yaml:"kubeNamespace"`     // Kubernetes namespace hosting the temporal-admintools pod (default: common)
-	FilterByOwnerID   bool   `yaml:"filterByOwnerID"`   // Filter workflows by resolved ownerID via temporal --query 'OwnerId="..."'
+	FilterByOwnerID   bool   `yaml:"filterByOwnerID"`   // Keep only workflows whose ID carries the resolved ownerID (server-side OwnerId query as a fallback)
 	OwnerID           string `yaml:"-"`                 // Resolved ownerID injected at runtime (not from yaml)
+}
+
+// TemporalWorkflowCollectionConfig configures the main Temporal workflow collection pass.
+// Deploy workflow IDs look like deploy-site-CP1-20260720-054850-own1029-cust5-f82a9e[-batch-1]
+// (PlatformServices 25.16+) or deploy-site-CP1-20260720-054850-usr1007-f82a9e (older releases).
+type TemporalWorkflowCollectionConfig struct {
+	Enabled                     bool                `yaml:"enabled"`                               // Enable temporal workflow data collection
+	WorkflowIdPrefix            string              `yaml:"workflowIdPrefix"`                      // Filter by workflow ID prefix
+	NumberOfWorkflows           int                 `yaml:"numberOfWorkflows"`                     // Number of workflows to collect (1-20)
+	Namespace                   string              `yaml:"namespace"`                             // Temporal namespace (default: configuration)
+	KubeNamespace               string              `yaml:"kubeNamespace"`                         // Kubernetes namespace hosting the temporal-admintools pod (default: common)
+	FilterByOwnerID             bool                `yaml:"filterByOwnerID"`                       // Filter workflows by resolved ownerID via temporal --query 'OwnerId="..."'
+	WorkflowIdKeyword           string              `yaml:"workflowIdKeyword"`                     // Only keep workflow IDs containing this substring (e.g. "batch"); empty = no filtering
+	AdditionalWorkflowPrefixes  []string            `yaml:"additionalWorkflowPrefixes,omitempty"`  // Extra workflow kinds collected regardless of workflowIdKeyword; key absent = defaults, [] = off
+	StartDate                   string              `yaml:"startDate"`                             // Only workflows started on/after this date (YYYY-MM-DD, UTC, or RFC3339); empty = no bound
+	EndDate                     string              `yaml:"endDate"`                               // Only workflows started on/before this date (YYYY-MM-DD inclusive, or RFC3339 exclusive); empty = no bound
+	FallbackToUnfilteredListing *bool               `yaml:"fallbackToUnfilteredListing,omitempty"` // When the OwnerId query finds nothing, list unfiltered and match the owner from the ID (default: true)
+	WorkflowActivitySets        map[string][]string `yaml:"workflowActivitySets"`                  // Per-workflow-type activity lists keyed by workflow ID prefix (e.g. "deploy-site")
+	OwnerID                     string              `yaml:"-"`                                     // Resolved ownerID injected at runtime (not from yaml)
+}
+
+// additionalPrefixes returns the configured additional workflow kinds, or the defaults when the
+// key is absent from config.yaml (so older config files pick up the new kinds automatically).
+func (c TemporalWorkflowCollectionConfig) additionalPrefixes() []string {
+	if c.AdditionalWorkflowPrefixes == nil {
+		return defaultAdditionalWorkflowPrefixes
+	}
+	var out []string
+	for _, p := range c.AdditionalWorkflowPrefixes {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func (c TemporalWorkflowCollectionConfig) fallbackEnabled() bool {
+	return c.FallbackToUnfilteredListing == nil || *c.FallbackToUnfilteredListing
+}
+
+// TemporalScheduleCollectionConfig configures Temporal schedule collection. Schedule IDs look like
+// schedule-site-CP1-20260720-054850-own1029-cust5-abc123 (PlatformServices 25.16+).
+type TemporalScheduleCollectionConfig struct {
+	Enabled           bool   `yaml:"enabled"`           // Enable temporal schedule data collection
+	NumberOfSchedules int    `yaml:"numberOfSchedules"` // Number of schedules to collect (1-20)
+	Namespace         string `yaml:"namespace"`         // Temporal namespace (default: configuration)
+	FilterByOwnerID   bool   `yaml:"filterByOwnerID"`   // Keep only schedules whose ID carries the resolved ownerID
+	OwnerID           string `yaml:"-"`                 // Resolved ownerID injected at runtime (not from yaml)
+}
+
+// TemporalRunOptions are per-run Temporal selection options resolved from CLI flags and config.
+type TemporalRunOptions struct {
+	ForceAllActivities   bool      // --all-activities (or the legacy --temporal --all): per-activity files for every activity
+	AllWorkflows         bool      // --all-workflows: ignore workflowIdKeyword/numberOfWorkflows, up to maxAllWorkflows per pass
+	StartTime            time.Time // Inclusive lower bound on workflow StartTime; zero = unbounded
+	EndTime              time.Time // Exclusive upper bound on workflow StartTime; zero = unbounded
+	SkipWorkflowPrefixes []string  // Kinds the main pass leaves to their own collector (ZTF) under --all-workflows
 }
 
 // Default log collection sources matching the shell script
@@ -828,23 +890,9 @@ type Config struct {
 			Enabled  bool   `yaml:"enabled"`  // Enable time-based collection
 			Duration string `yaml:"duration"` // Duration like "15m", "1h", "30m"
 		} `yaml:"timeBasedCollection"`
-		TemporalWorkflowCollection struct {
-			Enabled              bool                `yaml:"enabled"`              // Enable temporal workflow data collection
-			WorkflowIdPrefix     string              `yaml:"workflowIdPrefix"`     // Filter by workflow ID prefix
-			NumberOfWorkflows    int                 `yaml:"numberOfWorkflows"`    // Number of workflows to collect (1-20)
-			Namespace            string              `yaml:"namespace"`            // Temporal namespace (default: configuration)
-			KubeNamespace        string              `yaml:"kubeNamespace"`        // Kubernetes namespace hosting the temporal-admintools pod (default: common)
-			FilterByOwnerID      bool                `yaml:"filterByOwnerID"`      // Filter workflows by resolved ownerID via temporal --query 'OwnerId="..."'
-			WorkflowIdKeyword    string              `yaml:"workflowIdKeyword"`    // Only keep workflow IDs containing this substring (e.g. "batch"); empty = no filtering
-			WorkflowActivitySets map[string][]string `yaml:"workflowActivitySets"` // Per-workflow-type activity lists keyed by workflow ID prefix (e.g. "deploy-site")
-			OwnerID              string              `yaml:"-"`                    // Resolved ownerID injected at runtime (not from yaml)
-		} `yaml:"temporalWorkflowCollection"`
-		TemporalScheduleCollection struct {
-			Enabled           bool   `yaml:"enabled"`           // Enable temporal schedule data collection
-			NumberOfSchedules int    `yaml:"numberOfSchedules"` // Number of schedules to collect (1-20)
-			Namespace         string `yaml:"namespace"`         // Temporal namespace (default: configuration)
-		} `yaml:"temporalScheduleCollection"`
-		ZtfOnboardWorkflowCollection ZtfOnboardWorkflowConfig `yaml:"ztfOnboardWorkflowCollection"` // ZTF onboarding workflow collection (ztf-onboard-<serial>-<ownerID>-<hash>)
+		TemporalWorkflowCollection   TemporalWorkflowCollectionConfig `yaml:"temporalWorkflowCollection"`
+		TemporalScheduleCollection   TemporalScheduleCollectionConfig `yaml:"temporalScheduleCollection"`
+		ZtfOnboardWorkflowCollection ZtfOnboardWorkflowConfig         `yaml:"ztfOnboardWorkflowCollection"` // ZTF onboarding workflow collection (see ZtfOnboardWorkflowConfig for the ID formats)
 		LogAnalysis                  struct {
 			Enabled         bool     `yaml:"enabled"`         // Enable automatic log analysis
 			OutputFile      string   `yaml:"outputFile"`      // Output file name for analysis report
@@ -1398,24 +1446,10 @@ func collectKubernetesLogs(awsClient *ssh.Client, logFileName, userID, tempDir s
 		Value string `yaml:"value"`
 	} `yaml:"keyValueFilters"`
 	SpecificStrings []string `yaml:"specificStrings"`
-}, temporalConfig struct {
-	Enabled              bool                `yaml:"enabled"`
-	WorkflowIdPrefix     string              `yaml:"workflowIdPrefix"`
-	NumberOfWorkflows    int                 `yaml:"numberOfWorkflows"`
-	Namespace            string              `yaml:"namespace"`
-	KubeNamespace        string              `yaml:"kubeNamespace"`
-	FilterByOwnerID      bool                `yaml:"filterByOwnerID"`
-	WorkflowIdKeyword    string              `yaml:"workflowIdKeyword"`
-	WorkflowActivitySets map[string][]string `yaml:"workflowActivitySets"`
-	OwnerID              string              `yaml:"-"`
-}, temporalScheduleConfig struct {
-	Enabled           bool   `yaml:"enabled"`
-	NumberOfSchedules int    `yaml:"numberOfSchedules"`
-	Namespace         string `yaml:"namespace"`
-}, ztfOnboardConfig ZtfOnboardWorkflowConfig, podFileCollectionConfig struct {
+}, temporalConfig TemporalWorkflowCollectionConfig, temporalScheduleConfig TemporalScheduleCollectionConfig, ztfOnboardConfig ZtfOnboardWorkflowConfig, podFileCollectionConfig struct {
 	Enabled     bool                `yaml:"enabled"`
 	Collections []PodFileCollection `yaml:"collections"`
-}) (string, error) {
+}, temporalOpts TemporalRunOptions) (string, error) {
 	// Start timing the log collection process
 	logCollectionStartTime := time.Now()
 	logger.Info("Starting Kubernetes log collection...")
@@ -1705,7 +1739,7 @@ func collectKubernetesLogs(awsClient *ssh.Client, logFileName, userID, tempDir s
 	// Collect Temporal workflow information before archiving (if enabled and defaultEP1Logs is true)
 	if defaultEP1Logs && temporalConfig.Enabled {
 		logger.Info("Starting Temporal workflow information collection...")
-		err = collectTemporalWorkflowInfo(awsClient, temporalConfig, false, environment, username, tempDir, finalLogFileName)
+		err = collectTemporalWorkflowInfo(awsClient, temporalConfig, temporalOpts, environment, username, tempDir, finalLogFileName)
 		if err != nil {
 			logger.Warn("Temporal workflow collection failed: %v", err)
 			// Don't return here - continue with archive creation
@@ -1716,7 +1750,7 @@ func collectKubernetesLogs(awsClient *ssh.Client, logFileName, userID, tempDir s
 
 	// Collect ZTF onboarding workflow information before archiving (if enabled and defaultEP1Logs is true)
 	if defaultEP1Logs && ztfOnboardConfig.Enabled {
-		err = collectZtfOnboardWorkflows(awsClient, ztfOnboardConfig, temporalConfig.WorkflowActivitySets, false, tempDir, finalLogFileName)
+		err = collectZtfOnboardWorkflows(awsClient, ztfOnboardConfig, temporalConfig.WorkflowActivitySets, temporalOpts, tempDir, finalLogFileName)
 		if err != nil {
 			logger.Warn("ZTF onboarding workflow collection failed: %v", err)
 			// Don't return here - continue with archive creation
@@ -3720,17 +3754,7 @@ func collectSystemInfo(awsClient *ssh.Client, systemInfoConfig struct {
 }
 
 // collectTemporalWorkflowInfo collects Temporal workflow debugging information from the admin pod
-func collectTemporalWorkflowInfo(awsClient *ssh.Client, temporalConfig struct {
-	Enabled              bool                `yaml:"enabled"`
-	WorkflowIdPrefix     string              `yaml:"workflowIdPrefix"`
-	NumberOfWorkflows    int                 `yaml:"numberOfWorkflows"`
-	Namespace            string              `yaml:"namespace"`
-	KubeNamespace        string              `yaml:"kubeNamespace"`
-	FilterByOwnerID      bool                `yaml:"filterByOwnerID"`
-	WorkflowIdKeyword    string              `yaml:"workflowIdKeyword"`
-	WorkflowActivitySets map[string][]string `yaml:"workflowActivitySets"`
-	OwnerID              string              `yaml:"-"`
-}, forceAllActivities bool, environment, username, tempDir, finalLogFileName string) error {
+func collectTemporalWorkflowInfo(awsClient *ssh.Client, temporalConfig TemporalWorkflowCollectionConfig, opts TemporalRunOptions, environment, username, tempDir, finalLogFileName string) error {
 	if !temporalConfig.Enabled {
 		logger.Debug("Temporal workflow collection is disabled")
 		return nil
@@ -3802,93 +3826,220 @@ func collectTemporalWorkflowInfo(awsClient *ssh.Client, temporalConfig struct {
 
 	// Optional ownerID filter — uses the temporal CLI visibility query:
 	//   temporal workflow list --query 'OwnerId="<ownerID>"'
-	ownerQueryFlag := ""
+	ownerID := ""
 	if temporalConfig.FilterByOwnerID && temporalConfig.OwnerID != "" {
-		ownerQueryFlag = fmt.Sprintf(` --query 'OwnerId=\"%s\"'`, temporalConfig.OwnerID)
-		logger.Info("Filtering workflows by ownerID: %s", temporalConfig.OwnerID)
+		if isSafeVisibilityValue(temporalConfig.OwnerID) {
+			ownerID = temporalConfig.OwnerID
+			logger.Info("Filtering workflows by ownerID: %s", ownerID)
+		} else {
+			logger.Warn("ownerID %q contains unexpected characters — not used as a Temporal query filter", temporalConfig.OwnerID)
+		}
 	} else if temporalConfig.FilterByOwnerID {
 		logger.Warn("filterByOwnerID is enabled but no ownerID was resolved — listing all workflows")
 	}
-
-	// First: get the plain text tabular listing (human-readable, used for parsing workflow IDs)
-	listSession, err := awsClient.NewSession()
-	if err != nil {
-		return fmt.Errorf("failed to create session for workflow listing: %v", err)
+	if !opts.StartTime.IsZero() || !opts.EndTime.IsZero() {
+		logger.Info("Workflow start-time window: %s", describeDateRange(opts.StartTime, opts.EndTime))
 	}
 
-	listCmd := fmt.Sprintf("kubectl exec %s -n %s -- temporal workflow list --namespace %s%s 2>/dev/null",
-		adminPod, kubeNamespace, temporalNamespace, ownerQueryFlag)
-	listOutput, err := listSession.CombinedOutput(fmt.Sprintf("sudo su - -c \"%s\"", listCmd))
-	listSession.Close()
-	if err != nil {
-		return fmt.Errorf("failed to list temporal workflows: %v\nOutput: %s", err, string(listOutput))
+	query := buildTemporalVisibilityQuery(ownerID, opts.StartTime, opts.EndTime)
+	listStdout, listStderr, listErr := listTemporalWorkflows(awsClient, adminPod, kubeNamespace, temporalNamespace, query)
+	allIDs := extractAllWorkflowIDs(listStdout)
+	stderrNotes := listingStderrSection(listStderr)
+	var listingNotes []string
+
+	// The unfiltered listing is fetched at most once and shared by the owner fallback below and the
+	// additional-kinds pass, whose workflows may not carry the OwnerId search attribute.
+	var unfilteredIDs []string
+	var unfilteredStdout, unfilteredStderr string
+	var unfilteredErr error
+	unfilteredFetched := false
+	fetchUnfiltered := func() ([]string, error) {
+		if !unfilteredFetched {
+			unfilteredFetched = true
+			var err error
+			unfilteredStdout, unfilteredStderr, err = listTemporalWorkflows(awsClient, adminPod, kubeNamespace, temporalNamespace,
+				buildTemporalVisibilityQuery("", opts.StartTime, opts.EndTime))
+			if err != nil {
+				unfilteredErr = fmt.Errorf("%v%s", err, stderrSuffix(unfilteredStderr))
+			} else {
+				unfilteredIDs = extractAllWorkflowIDs(unfilteredStdout)
+			}
+		}
+		return unfilteredIDs, unfilteredErr
+	}
+
+	usedUnfilteredListing := false
+	if ownerID != "" && (listErr != nil || len(allIDs) == 0) && temporalConfig.fallbackEnabled() {
+		if listErr != nil {
+			logger.Warn("Owner-filtered workflow listing failed: %v%s", listErr, stderrSuffix(listStderr))
+		} else {
+			logger.Warn("Owner-filtered workflow listing (OwnerId=\"%s\") returned no workflows%s", ownerID, stderrSuffix(listStderr))
+		}
+		logger.Warn("Falling back to an unfiltered listing, matching ownerID %s from the workflow IDs", ownerID)
+		ufIDs, ufErr := fetchUnfiltered()
+		stderrNotes += listingStderrSection(unfilteredStderr)
+		if ufErr != nil {
+			return fmt.Errorf("failed to list temporal workflows (owner-filtered and unfiltered): %v", ufErr)
+		}
+		listStdout += "\n# ---- unfiltered listing (owner fallback) ----\n" + unfilteredStdout
+		ids, outcome := resolveOwnerFromIDs(ufIDs, ownerID)
+		switch outcome {
+		case ownerMatchMatched:
+			logger.Info("Owner fallback: %d of %d workflow(s) carry ownerID %s in their ID", len(ids), len(ufIDs), ownerID)
+			listingNotes = append(listingNotes, fmt.Sprintf("OwnerId query returned nothing; %d workflow(s) matched ownerID %s from their workflow ID", len(ids), ownerID))
+		case ownerMatchUnverified:
+			logger.Warn("%s", strings.Repeat("!", 70))
+			logger.Warn("  OWNER NOT VERIFIED: none of the %d listed workflow IDs carry an owner token,", len(ufIDs))
+			logger.Warn("  so workflows below are the newest matches from ALL owners, not only %s.", ownerID)
+			logger.Warn("%s", strings.Repeat("!", 70))
+			listingNotes = append(listingNotes, fmt.Sprintf("OwnerId query returned nothing and IDs carry no owner token: workflows are NOT verified to belong to owner %s", ownerID))
+		default:
+			logger.Warn("Owner fallback: none of the %d listed workflow(s) carry ownerID %s", len(ufIDs), ownerID)
+			listingNotes = append(listingNotes, fmt.Sprintf("OwnerId query returned nothing; none of the %d unfiltered workflow(s) carry ownerID %s", len(ufIDs), ownerID))
+		}
+		allIDs = ids
+		listErr = nil
+		usedUnfilteredListing = true
+	}
+	if listErr != nil {
+		return fmt.Errorf("failed to list temporal workflows: %v%s", listErr, stderrSuffix(listStderr))
+	}
+	if len(allIDs) == 0 && strings.TrimSpace(listStderr) != "" {
+		logger.Warn("Workflow listing returned no workflows%s", stderrSuffix(listStderr))
+	}
+
+	filterDescription := func() string {
+		var parts []string
+		if ownerID != "" {
+			parts = append(parts, "ownerID="+ownerID)
+		}
+		if temporalConfig.WorkflowIdPrefix != "" {
+			parts = append(parts, "prefix="+temporalConfig.WorkflowIdPrefix)
+		}
+		if opts.AllWorkflows {
+			parts = append(parts, fmt.Sprintf("--all-workflows (keyword and count ignored, up to %d)", maxAllWorkflows))
+		} else if temporalConfig.WorkflowIdKeyword != "" {
+			parts = append(parts, "workflowIdKeyword="+temporalConfig.WorkflowIdKeyword)
+		}
+		if !opts.StartTime.IsZero() || !opts.EndTime.IsZero() {
+			parts = append(parts, describeDateRange(opts.StartTime, opts.EndTime))
+		}
+		if len(parts) == 0 {
+			return "none"
+		}
+		return strings.Join(parts, ", ")
+	}()
+	notesSection := ""
+	for _, n := range listingNotes {
+		notesSection += "# Note: " + n + "\n"
 	}
 
 	// Save the tabular workflow listing as workflow_list.txt
 	writeFileToRemote(awsClient, fmt.Sprintf("%s/workflow_list.txt", temporalOutputDir),
-		fmt.Sprintf("# Temporal Workflow List\n# Namespace: %s\n# Collected: %s\n# Filter: %s\n%s\n\n%s",
-			temporalNamespace, time.Now().Format("2006-01-02 15:04:05"),
-			func() string {
-				var parts []string
-				if temporalConfig.FilterByOwnerID && temporalConfig.OwnerID != "" {
-					parts = append(parts, "ownerID="+temporalConfig.OwnerID)
-				}
-				if temporalConfig.WorkflowIdPrefix != "" {
-					parts = append(parts, "prefix="+temporalConfig.WorkflowIdPrefix)
-				}
-				if temporalConfig.WorkflowIdKeyword != "" {
-					parts = append(parts, "workflowIdKeyword="+temporalConfig.WorkflowIdKeyword)
-				}
-				if len(parts) == 0 {
-					return "none"
-				}
-				return strings.Join(parts, ", ")
-			}(),
-			strings.Repeat("-", 60),
-			string(listOutput)))
+		fmt.Sprintf("# Temporal Workflow List\n# Namespace: %s\n# Collected: %s\n# Filter: %s\n# Query: %s\n%s%s%s\n\n%s",
+			temporalNamespace, time.Now().Format("2006-01-02 15:04:05"), filterDescription, orDash(query),
+			notesSection, stderrNotes, strings.Repeat("-", 60), listStdout))
 
-	// Step 3: Extract workflow IDs from the tabular listing
-	listOutputStr := string(listOutput)
-	logger.Debug("Workflow list output (first 500 chars): %s", func() string {
-		if len(listOutputStr) > 500 {
-			return listOutputStr[:500] + "..."
-		}
-		return listOutputStr
-	}())
-	if temporalConfig.WorkflowIdKeyword != "" {
+	// Step 3: Select workflow IDs from the listing
+	logger.Debug("Workflow list output (first 500 chars): %s", truncateText(listStdout, 500))
+	if opts.AllWorkflows {
+		logger.Info("--all-workflows: ignoring workflowIdKeyword/numberOfWorkflows (up to %d)", maxAllWorkflows)
+	} else if temporalConfig.WorkflowIdKeyword != "" {
 		logger.Info("Filtering workflows to those containing '%s' in their ID (workflowIdKeyword)", temporalConfig.WorkflowIdKeyword)
 	}
-	workflowIDs := extractWorkflowIDs(listOutputStr, temporalConfig.WorkflowIdPrefix, temporalConfig.WorkflowIdKeyword, numberOfWorkflows)
+	workflowIDs := selectWorkflowIDs(allIDs, temporalConfig.WorkflowIdPrefix, temporalConfig.WorkflowIdKeyword, numberOfWorkflows, opts.AllWorkflows, opts.SkipWorkflowPrefixes)
+	collected := make(map[string]bool)
 	if len(workflowIDs) == 0 {
 		logger.Warn("No workflow IDs found matching the criteria")
 		writeFileToRemote(awsClient, fmt.Sprintf("%s/no_workflows_found.txt", temporalOutputDir),
-			fmt.Sprintf("No workflows found matching criteria.\nPrefix filter: '%s'\nWorkflow ID keyword filter: '%s'\nNamespace: %s\nRaw listing output:\n%s\n",
-				temporalConfig.WorkflowIdPrefix, temporalConfig.WorkflowIdKeyword, temporalNamespace, listOutputStr))
-		return nil
+			fmt.Sprintf("No workflows found matching criteria.\nPrefix filter: '%s'\nWorkflow ID keyword filter: '%s'\nNamespace: %s\nFilter: %s\nQuery: %s\n%s%sRaw listing output:\n%s\n",
+				temporalConfig.WorkflowIdPrefix, temporalConfig.WorkflowIdKeyword, temporalNamespace, filterDescription, orDash(query),
+				notesSection, stderrNotes, listStdout))
+	} else {
+		logger.Info("Found %d workflow(s) to collect information for", len(workflowIDs))
+		for i, wfID := range workflowIDs {
+			logger.Info("  %d. %s", i+1, wfID)
+		}
+
+		// Step 4: For each workflow, collect detailed information.
+		if err := collectWorkflowDetails(awsClient, adminPod, kubeNamespace, temporalNamespace, workflowIDs, temporalConfig.WorkflowActivitySets, opts.ForceAllActivities, temporalOutputDir, "deploy_workflows"); err != nil {
+			return err
+		}
+		for _, id := range workflowIDs {
+			collected[id] = true
+		}
 	}
 
-	logger.Info("Found %d workflow(s) to collect information for", len(workflowIDs))
-	for i, wfID := range workflowIDs {
-		logger.Info("  %d. %s", i+1, wfID)
+	// Step 5: Workflow kinds the keyword filter never selects (cp-reconcile, fetch-device-config, ...).
+	if prefixes := temporalConfig.additionalPrefixes(); len(prefixes) > 0 {
+		candidates := allIDs
+		perPrefix := numberOfWorkflows
+		if opts.AllWorkflows {
+			perPrefix = maxAllWorkflows
+		}
+		if ownerID != "" && !usedUnfilteredListing && temporalConfig.fallbackEnabled() {
+			for _, sel := range selectAdditionalWorkflowIDs(allIDs, prefixes, collected, perPrefix) {
+				if len(sel.IDs) > 0 {
+					continue
+				}
+				// Some kinds may not carry the OwnerId search attribute; match the owner from the ID instead.
+				ufIDs, err := fetchUnfiltered()
+				if err != nil {
+					logger.Warn("Unfiltered listing for additional workflow kinds failed: %v", err)
+				} else {
+					candidates = mergeWorkflowIDLists(filterIDsByOwner(ufIDs, ownerID), allIDs)
+				}
+				writeFileToRemote(awsClient, fmt.Sprintf("%s/workflow_list_unfiltered.txt", temporalOutputDir),
+					fmt.Sprintf("# Temporal Workflow List (no OwnerId query; used to find additional workflow kinds by owner token)\n# Namespace: %s\n# Collected: %s\n# Owner matched from ID: %s\n# Query: %s\n%s%s\n\n%s",
+						temporalNamespace, time.Now().Format("2006-01-02 15:04:05"), ownerID,
+						orDash(buildTemporalVisibilityQuery("", opts.StartTime, opts.EndTime)),
+						listingStderrSection(unfilteredStderr), strings.Repeat("-", 60), unfilteredStdout))
+				break
+			}
+		}
+		collected = collectAdditionalWorkflowKinds(awsClient, adminPod, kubeNamespace, temporalNamespace, candidates, prefixes, perPrefix, collected, temporalConfig.WorkflowActivitySets, opts.ForceAllActivities, temporalOutputDir)
 	}
 
-	// Step 4: For each workflow, collect detailed information.
-	if err := collectWorkflowDetails(awsClient, adminPod, kubeNamespace, temporalNamespace, workflowIDs, temporalConfig.WorkflowActivitySets, forceAllActivities, temporalOutputDir, "deploy_workflows"); err != nil {
-		return err
-	}
-
-	logger.Info("Temporal workflow collection completed: %d workflow(s) collected", len(workflowIDs))
+	logger.Info("Temporal workflow collection completed: %d workflow(s) collected", len(collected))
 	logger.Info("Temporal data saved to remote directory: %s", temporalOutputDir)
 
 	return nil
+}
+
+// collectAdditionalWorkflowKinds collects, per prefix, the newest workflows of kinds that the main
+// pass's workflowIdKeyword never selects. Each kind gets its own activity status report.
+// Returns the updated set of collected workflow IDs.
+func collectAdditionalWorkflowKinds(awsClient *ssh.Client, adminPod, kubeNamespace, temporalNamespace string, candidateIDs, prefixes []string, perPrefix int, collected map[string]bool, workflowActivitySets map[string][]string, forceAllActivities bool, temporalOutputDir string) map[string]bool {
+	logger.Info("%s", strings.Repeat("-", 70))
+	logger.Info("  ADDITIONAL WORKFLOW KINDS - %s", strings.Join(prefixes, ", "))
+	logger.Info("%s", strings.Repeat("-", 70))
+	for _, sel := range selectAdditionalWorkflowIDs(candidateIDs, prefixes, collected, perPrefix) {
+		if len(sel.IDs) == 0 {
+			logger.Info("No '%s' workflows found in the listing", sel.Prefix)
+			continue
+		}
+		logger.Info("Found %d '%s' workflow(s):", len(sel.IDs), sel.Prefix)
+		for i, id := range sel.IDs {
+			logger.Info("  %d. %s", i+1, id)
+		}
+		label := "additional_" + strings.TrimSuffix(sel.Prefix, "-")
+		if err := collectWorkflowDetails(awsClient, adminPod, kubeNamespace, temporalNamespace, sel.IDs, workflowActivitySets, forceAllActivities, temporalOutputDir, label); err != nil {
+			logger.Warn("Collection of '%s' workflows failed: %v", sel.Prefix, err)
+			continue
+		}
+		for _, id := range sel.IDs {
+			collected[id] = true
+		}
+	}
+	return collected
 }
 
 // collectWorkflowDetails fetches and writes detailed information (input/output/activities/detailed
 // history) for each given workflow ID. Instead of issuing one remote `kubectl exec` per field
 // (input/output/activities/etc, which was fragile due to nested shell quoting and repeated
 // round-trips), it fetches the full event history JSON once per workflow and decodes everything
-// locally. Shared by collectTemporalWorkflowInfo (deploy-site/deploy-device style workflows) and
-// collectZtfOnboardWorkflows (ztf-onboard-<serial>-<ownerID>-<hash> workflows).
+// locally. Shared by collectTemporalWorkflowInfo (deploy-site/deploy-device style workflows and the
+// additional workflow kinds) and collectZtfOnboardWorkflows (ztf-onboard-... workflows).
 func collectWorkflowDetails(awsClient *ssh.Client, adminPod, kubeNamespace, temporalNamespace string, workflowIDs []string, workflowActivitySets map[string][]string, forceAllActivities bool, temporalOutputDir, reportLabel string) error {
 	var flaggedActivities []TemporalActivityIssue
 	var missingActivities []TemporalMissingActivity
@@ -3990,7 +4141,7 @@ func collectWorkflowDetails(awsClient *ssh.Client, adminPod, kubeNamespace, temp
 			activityNames = nil
 		}
 		if len(activityNames) == 0 {
-			// No configured activity set matched (or "ALL"/--temporal --all was specified) —
+			// No configured activity set matched (or "ALL"/--all-activities was specified) —
 			// fall back to all activities discovered in the history
 			seen := make(map[string]bool)
 			for _, a := range discoveredActivities {
@@ -4000,7 +4151,7 @@ func collectWorkflowDetails(awsClient *ssh.Client, adminPod, kubeNamespace, temp
 				}
 			}
 			if forceAllActivities {
-				logger.Info("  --temporal --all: collecting all %d discovered activities for workflow %s", len(activityNames), workflowID)
+				logger.Info("  --all-activities: collecting all %d discovered activities for workflow %s", len(activityNames), workflowID)
 			} else if usingAll {
 				logger.Info("  workflowActivitySets['%s'] = ALL — collecting all %d discovered activities for workflow %s", matchedKey, len(activityNames), workflowID)
 			} else if len(activityNames) > 0 {
@@ -4201,12 +4352,13 @@ func writeTemporalActivityStatusReport(awsClient *ssh.Client, temporalOutputDir,
 }
 
 // collectZtfOnboardWorkflows collects Temporal ZTF (Zero-Touch onboarding) workflow data.
-// Workflow IDs follow the shape ztf-onboard-<serial>-<ownerID>-<hash>, e.g.
-// "ztf-onboard-JA142040G-00471-1029-2817cb". If ztfConfig.SerialNumbers is set (comma-separated),
-// only workflows for those specific serials are collected (multiple serials = multiple filters
-// applied, OR'd together). If empty, falls back to the most recent NumberOfWorkflows matching
-// workflows (newest-first, same convention as temporalWorkflowCollection.numberOfWorkflows).
-func collectZtfOnboardWorkflows(awsClient *ssh.Client, ztfConfig ZtfOnboardWorkflowConfig, workflowActivitySets map[string][]string, forceAllActivities bool, tempDir, finalLogFileName string) error {
+// Workflow IDs look like ztf-onboard-JA142040G-00471-20260720-054850-own1029-cust5-2817cb
+// (PlatformServices 25.16+) or ztf-onboard-JA142040G-00471-1029-2817cb (older releases).
+// If ztfConfig.SerialNumbers is set (comma-separated), only workflows for those specific serials
+// are collected (multiple serials = multiple filters applied, OR'd together). If empty, falls back
+// to the most recent NumberOfWorkflows matching workflows (newest-first, same convention as
+// temporalWorkflowCollection.numberOfWorkflows), or up to maxAllWorkflows with --all-workflows.
+func collectZtfOnboardWorkflows(awsClient *ssh.Client, ztfConfig ZtfOnboardWorkflowConfig, workflowActivitySets map[string][]string, opts TemporalRunOptions, tempDir, finalLogFileName string) error {
 	if !ztfConfig.Enabled {
 		logger.Debug("ZTF onboarding workflow collection is disabled")
 		return nil
@@ -4281,10 +4433,10 @@ func collectZtfOnboardWorkflows(awsClient *ssh.Client, ztfConfig ZtfOnboardWorkf
 	}
 	logger.Info("Found Temporal admin pod: %s", adminPod)
 
-	// ZTF workflows have no OwnerId search attribute in Temporal (unlike deploy workflows),
-	// so a server-side OwnerId query returns zero ZTF results. Filter client-side instead,
-	// using the numeric ownerID embedded as a dash-bounded token in the workflow ID string
-	// (e.g. "-1204-" in "ztf-onboard-JA062313G-00275-1204-ebc4b4").
+	// ZTF workflows are filtered client-side by the owner embedded in the workflow ID: the labelled
+	// "-own<ownerID>-cust<customerID>" token (25.16+) or the bare "-<ownerID>-" token of older IDs.
+	// 25.16+ ZTF workflows also carry the OwnerId search attribute, so a server-side OwnerId query
+	// is used as a fallback when the ID match finds nothing.
 	numericOwnerID := ""
 	if ztfConfig.FilterByOwnerID && ztfConfig.OwnerID != "" {
 		numericOwnerID = ztfConfig.OwnerID
@@ -4292,32 +4444,43 @@ func collectZtfOnboardWorkflows(awsClient *ssh.Client, ztfConfig ZtfOnboardWorkf
 	} else if ztfConfig.FilterByOwnerID {
 		logger.Warn("filterByOwnerID is enabled but no ownerID was resolved — collecting all ZTF workflows")
 	}
+	if !opts.StartTime.IsZero() || !opts.EndTime.IsZero() {
+		logger.Info("ZTF start-time window: %s", describeDateRange(opts.StartTime, opts.EndTime))
+	}
 
-	listSession, err := awsClient.NewSession()
+	dateQuery := buildTemporalVisibilityQuery("", opts.StartTime, opts.EndTime)
+	listOutputStr, listStderr, err := listTemporalWorkflows(awsClient, adminPod, kubeNamespace, temporalNamespace, dateQuery)
 	if err != nil {
-		return fmt.Errorf("failed to create session for ztf onboard workflow listing: %v", err)
+		return fmt.Errorf("failed to list temporal workflows: %v%s", err, stderrSuffix(listStderr))
 	}
-	listCmd := fmt.Sprintf("kubectl exec %s -n %s -- temporal workflow list --namespace %s 2>/dev/null",
-		adminPod, kubeNamespace, temporalNamespace)
-	listOutput, err := listSession.CombinedOutput(fmt.Sprintf("sudo su - -c \"%s\"", listCmd))
-	listSession.Close()
-	if err != nil {
-		return fmt.Errorf("failed to list temporal workflows: %v\nOutput: %s", err, string(listOutput))
-	}
-	listOutputStr := string(listOutput)
+	stderrNotes := listingStderrSection(listStderr)
 
 	// Extract all workflow IDs matching the ztf-onboard prefix first (no count cutoff yet —
 	// the cutoff/serial filtering below decides the final set).
 	allMatchingIDs := extractWorkflowIDs(listOutputStr, workflowIdPrefix, "", 1000)
+	if len(allMatchingIDs) == 0 && strings.TrimSpace(listStderr) != "" {
+		logger.Warn("ZTF workflow listing returned no workflows%s", stderrSuffix(listStderr))
+	}
+	ztfInListing := allMatchingIDs
+	ownerMatchSource := ""
 	if numericOwnerID != "" {
-		ownerToken := "-" + numericOwnerID + "-"
-		var filtered []string
-		for _, id := range allMatchingIDs {
-			if strings.Contains(id, ownerToken) {
-				filtered = append(filtered, id)
+		filtered := filterIDsByOwner(allMatchingIDs, numericOwnerID)
+		logger.Info("Owner ID filter (%s): %d of %d ZTF workflow(s) match", numericOwnerID, len(filtered), len(allMatchingIDs))
+		ownerMatchSource = "workflow ID owner token"
+		if len(filtered) == 0 && isSafeVisibilityValue(numericOwnerID) {
+			ownerQuery := buildTemporalVisibilityQuery(numericOwnerID, opts.StartTime, opts.EndTime)
+			logger.Info("Trying server-side OwnerId query for ZTF onboarding workflows: %s", ownerQuery)
+			srvOut, srvStderr, srvErr := listTemporalWorkflows(awsClient, adminPod, kubeNamespace, temporalNamespace, ownerQuery)
+			stderrNotes += listingStderrSection(srvStderr)
+			if srvErr != nil {
+				logger.Warn("Server-side OwnerId query failed: %v%s", srvErr, stderrSuffix(srvStderr))
+			} else if srvIDs := extractWorkflowIDs(srvOut, workflowIdPrefix, "", 1000); len(srvIDs) > 0 {
+				logger.Info("Server-side OwnerId query found %d ZTF onboarding workflow(s)", len(srvIDs))
+				filtered = srvIDs
+				ownerMatchSource = "server-side OwnerId query"
+				listOutputStr += "\n# ---- OwnerId query: " + ownerQuery + " ----\n" + srvOut
 			}
 		}
-		logger.Info("Owner ID filter (%s): %d of %d ZTF workflow(s) match", numericOwnerID, len(filtered), len(allMatchingIDs))
 		allMatchingIDs = filtered
 	}
 
@@ -4328,25 +4491,55 @@ func collectZtfOnboardWorkflows(awsClient *ssh.Client, ztfConfig ZtfOnboardWorkf
 		selectedIDs = filterWorkflowIDsBySerialNumbers(allMatchingIDs, serialNumbers)
 		filterDescription = "serialNumbers=" + strings.Join(serialNumbers, ",")
 	} else {
-		logger.Info("No serialNumbers configured — collecting the most recent %d ZTF onboarding workflow(s)", numberOfWorkflows)
-		if len(allMatchingIDs) > numberOfWorkflows {
-			selectedIDs = allMatchingIDs[:numberOfWorkflows]
+		limit := numberOfWorkflows
+		if opts.AllWorkflows {
+			limit = maxAllWorkflows
+			logger.Info("--all-workflows: collecting up to %d ZTF onboarding workflow(s)", limit)
+			filterDescription = fmt.Sprintf("--all-workflows (up to %d)", limit)
+		} else {
+			logger.Info("No serialNumbers configured — collecting the most recent %d ZTF onboarding workflow(s)", numberOfWorkflows)
+			filterDescription = fmt.Sprintf("most recent %d (no serialNumbers configured)", numberOfWorkflows)
+		}
+		if len(allMatchingIDs) > limit {
+			selectedIDs = allMatchingIDs[:limit]
 		} else {
 			selectedIDs = allMatchingIDs
 		}
-		filterDescription = fmt.Sprintf("most recent %d (no serialNumbers configured)", numberOfWorkflows)
+	}
+	if numericOwnerID != "" {
+		filterDescription += fmt.Sprintf(", ownerID=%s (matched by %s)", numericOwnerID, ownerMatchSource)
+	}
+	if !opts.StartTime.IsZero() || !opts.EndTime.IsZero() {
+		filterDescription += ", " + describeDateRange(opts.StartTime, opts.EndTime)
 	}
 
 	writeFileToRemote(awsClient, fmt.Sprintf("%s/ztf_onboard_workflow_list.txt", temporalOutputDir),
-		fmt.Sprintf("# ZTF Onboarding Workflow List\n# Namespace: %s\n# Collected: %s\n# Prefix: %s\n# Filter: %s\n%s\n\n%s",
+		fmt.Sprintf("# ZTF Onboarding Workflow List\n# Namespace: %s\n# Collected: %s\n# Prefix: %s\n# Filter: %s\n%s%s\n\n%s",
 			temporalNamespace, time.Now().Format("2006-01-02 15:04:05"), workflowIdPrefix, filterDescription,
-			strings.Repeat("-", 60), listOutputStr))
+			stderrNotes, strings.Repeat("-", 60), listOutputStr))
 
 	if len(selectedIDs) == 0 {
 		logger.Warn("No ZTF onboarding workflows found matching criteria")
+		var sample strings.Builder
+		for i, id := range ztfInListing {
+			if i == 5 {
+				break
+			}
+			if owner, ok := workflowOwnerToken(id); ok {
+				sample.WriteString(fmt.Sprintf("  %s   (owner token: %s)\n", id, owner))
+			} else {
+				sample.WriteString(fmt.Sprintf("  %s   (no labelled owner token)\n", id))
+			}
+		}
 		writeFileToRemote(awsClient, fmt.Sprintf("%s/no_ztf_onboard_workflows_found.txt", temporalOutputDir),
-			fmt.Sprintf("No ZTF onboarding workflows found.\nPrefix: %s\nSerial numbers: %s\nNamespace: %s\n",
-				workflowIdPrefix, ztfConfig.SerialNumbers, temporalNamespace))
+			fmt.Sprintf("No ZTF onboarding workflows found.\nPrefix: %s\nSerial numbers: %s\nNamespace: %s\nFilter: %s\nZTF workflows in listing (any owner): %d\n%s%s",
+				workflowIdPrefix, ztfConfig.SerialNumbers, temporalNamespace, filterDescription, len(ztfInListing),
+				func() string {
+					if sample.Len() == 0 {
+						return ""
+					}
+					return "Newest ZTF workflow IDs in listing:\n" + sample.String()
+				}(), stderrNotes))
 		return nil
 	}
 
@@ -4355,7 +4548,7 @@ func collectZtfOnboardWorkflows(awsClient *ssh.Client, ztfConfig ZtfOnboardWorkf
 		logger.Info("  %d. %s", i+1, wfID)
 	}
 
-	if err := collectWorkflowDetails(awsClient, adminPod, kubeNamespace, temporalNamespace, selectedIDs, workflowActivitySets, forceAllActivities, temporalOutputDir, "ztf_onboard"); err != nil {
+	if err := collectWorkflowDetails(awsClient, adminPod, kubeNamespace, temporalNamespace, selectedIDs, workflowActivitySets, opts.ForceAllActivities, temporalOutputDir, "ztf_onboard"); err != nil {
 		return err
 	}
 
@@ -4368,7 +4561,7 @@ func collectZtfOnboardWorkflows(awsClient *ssh.Client, ztfConfig ZtfOnboardWorkf
 // filterWorkflowIDsBySerialNumbers keeps workflow IDs containing "-<serial>-" (case-insensitive)
 // for ANY of the given serial numbers. Matching on the dash-bounded substring (rather than
 // positional splitting) correctly handles serial numbers that themselves contain dashes
-// (e.g. "JA142040G-00471" in "ztf-onboard-JA142040G-00471-1029-2817cb").
+// (e.g. "JA142040G-00471" in "ztf-onboard-JA142040G-00471-20260720-054850-own1029-cust5-2817cb").
 func filterWorkflowIDsBySerialNumbers(workflowIDs []string, serialNumbers []string) []string {
 	var filtered []string
 	for _, id := range workflowIDs {
@@ -4382,6 +4575,29 @@ func filterWorkflowIDsBySerialNumbers(workflowIDs []string, serialNumbers []stri
 		}
 	}
 	return filtered
+}
+
+// runRemoteCommandSplit runs cmd as root via sudo su - -c "<cmd>" and returns stdout and stderr
+// separately, so a CLI error or a rejected query is visible instead of looking like an empty
+// result, without polluting the output that gets parsed.
+func runRemoteCommandSplit(awsClient *ssh.Client, cmd string) (string, string, error) {
+	session, err := awsClient.NewSession()
+	if err != nil {
+		return "", "", fmt.Errorf("failed to create SSH session: %v", err)
+	}
+	defer session.Close()
+	var stdout, stderr bytes.Buffer
+	session.Stdout = &stdout
+	session.Stderr = &stderr
+	err = session.Run(fmt.Sprintf("sudo su - -c \"%s\"", cmd))
+	return stdout.String(), stderr.String(), err
+}
+
+// listTemporalWorkflows runs `temporal workflow list` in the admin pod with an optional visibility query.
+func listTemporalWorkflows(awsClient *ssh.Client, adminPod, kubeNamespace, temporalNamespace, query string) (string, string, error) {
+	cmd := fmt.Sprintf("kubectl exec %s -n %s -- temporal workflow list --namespace %s%s",
+		adminPod, kubeNamespace, temporalNamespace, temporalQueryFlag(query))
+	return runRemoteCommandSplit(awsClient, cmd)
 }
 
 // executeTemporalCommand runs a command via SSH and returns the output string
@@ -5287,13 +5503,21 @@ func dominantFailure(workflows []flowHTMLWorkflow) (string, int) {
 
 // workflowKindLabel derives a short badge from the workflow ID prefix.
 func workflowKindLabel(id string) string {
-	switch {
-	case strings.HasPrefix(id, "deploy-site-"):
-		return "deploy-site"
-	case strings.HasPrefix(id, "deploy-device-"):
-		return "deploy-device"
-	case strings.HasPrefix(id, "ztf-onboard-"):
-		return "ztf-onboard"
+	// Longer prefixes first: "auto-deploy-new-onboard-" must not fall through to a generic match.
+	for _, kind := range []string{
+		"auto-deploy-new-onboard",
+		"auto-deploy-reconnect",
+		"fetch-device-config",
+		"uztna-cert-deploy",
+		"deploy-profile",
+		"deploy-device",
+		"deploy-site",
+		"cp-reconcile",
+		"ztf-onboard",
+	} {
+		if strings.HasPrefix(id, kind+"-") {
+			return kind
+		}
 	}
 	if idx := strings.Index(id, "-"); idx > 0 {
 		return id[:idx]
@@ -6478,7 +6702,7 @@ func findEventsByScheduledID(events []map[string]interface{}, sid string) []map[
 
 // resolveActivitySetForWorkflow finds the workflowActivitySets entry whose key is the
 // longest prefix match of the workflow ID (e.g. key "deploy-site" matches
-// "deploy-site-CP1-20260720-054850-usr1007-f82a9e-batch-1"). Returns the matched
+// "deploy-site-CP1-20260720-054850-own1029-cust5-f82a9e-batch-1"). Returns the matched
 // activity list and the matched key (empty if no match).
 func resolveActivitySetForWorkflow(workflowID string, sets map[string][]string) ([]string, string) {
 	bestKey := ""
@@ -6849,11 +7073,7 @@ func extractWorkflowIDs(listOutput string, prefixFilter string, workflowIdKeywor
 }
 
 // collectTemporalScheduleInfo collects Temporal schedule information from the admin pod
-func collectTemporalScheduleInfo(awsClient *ssh.Client, temporalConfig struct {
-	Enabled           bool   `yaml:"enabled"`
-	NumberOfSchedules int    `yaml:"numberOfSchedules"`
-	Namespace         string `yaml:"namespace"`
-}, environment, username, tempDir, finalLogFileName string) error {
+func collectTemporalScheduleInfo(awsClient *ssh.Client, temporalConfig TemporalScheduleCollectionConfig, environment, username, tempDir, finalLogFileName string) error {
 	if !temporalConfig.Enabled {
 		logger.Debug("Temporal schedule collection is disabled")
 		return nil
@@ -6917,41 +7137,54 @@ func collectTemporalScheduleInfo(awsClient *ssh.Client, temporalConfig struct {
 	// Step 2: List schedules
 	logger.Info("Listing schedules in namespace '%s'...", temporalNamespace)
 
-	listSession, err := awsClient.NewSession()
-	if err != nil {
-		return fmt.Errorf("failed to create session for schedule listing: %v", err)
-	}
-
-	listCmd := fmt.Sprintf("kubectl exec %s -n common -- temporal schedule list --namespace %s 2>/dev/null",
+	listCmd := fmt.Sprintf("kubectl exec %s -n common -- temporal schedule list --namespace %s",
 		adminPod, temporalNamespace)
-	listOutput, err := listSession.CombinedOutput(fmt.Sprintf("sudo su - -c \"%s\"", listCmd))
-	listSession.Close()
+	listOutputStr, listStderr, err := runRemoteCommandSplit(awsClient, listCmd)
 	if err != nil {
-		return fmt.Errorf("failed to list temporal schedules: %v\\nOutput: %s", err, string(listOutput))
+		return fmt.Errorf("failed to list temporal schedules: %v%s", err, stderrSuffix(listStderr))
+	}
+	stderrNotes := listingStderrSection(listStderr)
+
+	// Step 3: Extract schedule IDs from the listing, optionally keeping only the resolved owner's.
+	logger.Debug("Schedule list output (first 500 chars): %s", truncateText(listOutputStr, 500))
+	allScheduleIDs := extractScheduleIDs(listOutputStr, math.MaxInt)
+	scheduleIDs := allScheduleIDs
+	ownerNote := ""
+	if temporalConfig.FilterByOwnerID && temporalConfig.OwnerID != "" {
+		ids, outcome := resolveOwnerFromIDs(allScheduleIDs, temporalConfig.OwnerID)
+		switch outcome {
+		case ownerMatchMatched:
+			logger.Info("Owner ID filter (%s): %d of %d schedule(s) match", temporalConfig.OwnerID, len(ids), len(allScheduleIDs))
+			ownerNote = "ownerID=" + temporalConfig.OwnerID
+		case ownerMatchUnverified:
+			// Schedule IDs created before PlatformServices 25.16 carry no owner token; keep the
+			// pre-2.8.3 behaviour rather than silently collecting nothing.
+			logger.Warn("No schedule ID carries an owner token - owner filter skipped, keeping all %d", len(allScheduleIDs))
+			ownerNote = "ownerID=" + temporalConfig.OwnerID + " NOT applied (schedule IDs carry no owner token)"
+		default:
+			logger.Warn("Owner ID filter (%s): 0 of %d schedule(s) match", temporalConfig.OwnerID, len(allScheduleIDs))
+			ownerNote = "ownerID=" + temporalConfig.OwnerID
+		}
+		scheduleIDs = ids
+	} else if temporalConfig.FilterByOwnerID {
+		logger.Warn("filterByOwnerID is set but no ownerID was resolved - keeping schedules of all owners")
+	}
+	if len(scheduleIDs) > numberOfSchedules {
+		scheduleIDs = scheduleIDs[:numberOfSchedules]
 	}
 
 	// Save the schedule listing as schedule_list.txt
 	writeFileToRemote(awsClient, fmt.Sprintf("%s/schedule_list.txt", temporalOutputDir),
-		fmt.Sprintf("# Temporal Schedule List\n# Namespace: %s\n# Collected: %s\n%s\n\n%s",
-			temporalNamespace, time.Now().Format("2006-01-02 15:04:05"),
-			strings.Repeat("-", 60),
-			string(listOutput)))
+		fmt.Sprintf("# Temporal Schedule List\n# Namespace: %s\n# Collected: %s\n# Filter: %s\n%s%s\n\n%s",
+			temporalNamespace, time.Now().Format("2006-01-02 15:04:05"), orDash(ownerNote),
+			stderrNotes, strings.Repeat("-", 60),
+			listOutputStr))
 
-	// Step 3: Extract schedule IDs from the listing
-	listOutputStr := string(listOutput)
-	logger.Debug("Schedule list output (first 500 chars): %s", func() string {
-		if len(listOutputStr) > 500 {
-			return listOutputStr[:500] + "..."
-		}
-		return listOutputStr
-	}())
-
-	scheduleIDs := extractScheduleIDs(listOutputStr, numberOfSchedules)
 	if len(scheduleIDs) == 0 {
-		logger.Warn("No schedule IDs found")
+		logger.Warn("No schedule IDs found%s", stderrSuffix(listStderr))
 		writeFileToRemote(awsClient, fmt.Sprintf("%s/no_schedules_found.txt", temporalOutputDir),
-			fmt.Sprintf("No schedules found.\nNamespace: %s\nRaw listing output:\n%s\n",
-				temporalNamespace, listOutputStr))
+			fmt.Sprintf("No schedules found.\nNamespace: %s\nFilter: %s\nSchedules in listing (any owner): %d\n%sRaw listing output:\n%s\n",
+				temporalNamespace, orDash(ownerNote), len(allScheduleIDs), stderrNotes, listOutputStr))
 		return nil
 	}
 
@@ -13337,7 +13570,13 @@ func main() {
 	modeVersion := flag.Bool("version", false, "Collect only application version information")
 	modeDeviceLogs := flag.Bool("device-logs", false, "Collect only network device logs and diagnostics")
 	modeDatabase := flag.Bool("database", false, "Collect only database query results")
-	modeTemporal := flag.Bool("temporal", false, "Collect Temporal workflow + schedule data (nothing else), then run log analysis on it (status validation, flow report, HTML) if logAnalysis.enabled in config.yaml. Combine with --all to force collecting ALL activities for every workflow (ignores workflowActivitySets matching); without --all, activities follow workflowActivitySets configured in config.yaml")
+	modeTemporal := flag.Bool("temporal", false, "Collect Temporal workflow + schedule data (nothing else), then run log analysis on it (status validation, flow report, HTML) if logAnalysis.enabled in config.yaml. '--temporal --all' is kept as an alias for '--temporal --all-activities'")
+
+	// Temporal selection modifiers (combine with --all, --logs-only, --temporal, or config mode)
+	allActivities := flag.Bool("all-activities", false, "Temporal modifier: collect per-activity input/output/status files for EVERY activity of each workflow (ignores workflowActivitySets). Works with --all, --logs-only, --temporal and config mode")
+	allWorkflows := flag.Bool("all-workflows", false, fmt.Sprintf("Temporal modifier: ignore workflowIdKeyword and numberOfWorkflows and collect every matching workflow (owner/date filters still apply; up to %d per pass)", maxAllWorkflows))
+	workflowStartDate := flag.String("workflow-start-date", "", "Temporal modifier: only workflows started on/after this date (YYYY-MM-DD as a UTC day, or RFC3339). Overrides temporalWorkflowCollection.startDate")
+	workflowEndDate := flag.String("workflow-end-date", "", "Temporal modifier: only workflows started on/before this date (YYYY-MM-DD, whole UTC day included; or RFC3339, exclusive). Overrides temporalWorkflowCollection.endDate")
 
 	// Log collection configuration flags
 	logFileName := flag.String("log-name", "", "Name for the log collection (without extension)")
@@ -13371,10 +13610,17 @@ func main() {
 		fmt.Fprintf(os.Stderr, "  --version          Collect only application version information\n")
 		fmt.Fprintf(os.Stderr, "  --device-logs      Collect only network device logs and diagnostics\n")
 		fmt.Fprintf(os.Stderr, "  --database         Collect only database query results\n")
-		fmt.Fprintf(os.Stderr, "  --temporal         Collect only Temporal workflow + schedule data, then analyze it (add --all for ALL activities)\n")
+		fmt.Fprintf(os.Stderr, "  --temporal         Collect only Temporal workflow + schedule data, then analyze it\n")
 		fmt.Fprintf(os.Stderr, "  --analyze <path>   Analyze local log files/directory (no SSH required)\n")
 		fmt.Fprintf(os.Stderr, "  --analyze-ai <path> AI-powered root cause analysis (launches GUI)\n")
 		fmt.Fprintf(os.Stderr, "  --gui              Launch web-based GUI control panel\n\n")
+		fmt.Fprintf(os.Stderr, "Temporal Modifiers (combine with --all, --logs-only, --temporal or config mode):\n")
+		fmt.Fprintf(os.Stderr, "  --all-activities           Per-activity files for EVERY activity (ignores workflowActivitySets)\n")
+		fmt.Fprintf(os.Stderr, "                             '--temporal --all' still works as an alias for '--temporal --all-activities'\n")
+		fmt.Fprintf(os.Stderr, "  --all-workflows            Ignore workflowIdKeyword/numberOfWorkflows (up to %d per pass)\n", maxAllWorkflows)
+		fmt.Fprintf(os.Stderr, "  --workflow-start-date <d>  Only workflows started on/after <d> (YYYY-MM-DD UTC, or RFC3339)\n")
+		fmt.Fprintf(os.Stderr, "  --workflow-end-date <d>    Only workflows started on/before <d> (YYYY-MM-DD UTC, or RFC3339)\n")
+		fmt.Fprintf(os.Stderr, "  Example: --all --all-activities   (everything, plus every Temporal activity, in one run)\n\n")
 		fmt.Fprintf(os.Stderr, "General Options:\n")
 		flag.PrintDefaults()
 	}
@@ -13557,6 +13803,38 @@ func main() {
 		collectDatabase = config.DatabaseCollection.Enabled
 	}
 
+	// Resolve the Temporal selection modifiers. They only affect runs that collect Temporal data.
+	temporalWillRun := selectedMode == "temporal" || collectLogs
+	temporalModifiersUsed := *allActivities || *allWorkflows || *workflowStartDate != "" || *workflowEndDate != ""
+	temporalOpts := TemporalRunOptions{
+		// "--temporal --all" predates --all-activities and keeps its meaning.
+		ForceAllActivities: *allActivities || (*modeTemporal && *modeAll),
+		AllWorkflows:       *allWorkflows,
+	}
+	startValue := config.LogCollection.TemporalWorkflowCollection.StartDate
+	endValue := config.LogCollection.TemporalWorkflowCollection.EndDate
+	if *workflowStartDate != "" {
+		startValue = *workflowStartDate
+	}
+	if *workflowEndDate != "" {
+		endValue = *workflowEndDate
+	}
+	if start, end, rangeErr := resolveTemporalDateRange(startValue, endValue); rangeErr != nil {
+		if temporalWillRun {
+			fmt.Fprintf(os.Stderr, "Error: invalid Temporal workflow date range: %v\n", rangeErr)
+			os.Exit(1)
+		}
+	} else {
+		temporalOpts.StartTime, temporalOpts.EndTime = start, end
+	}
+	if temporalOpts.AllWorkflows && config.LogCollection.ZtfOnboardWorkflowCollection.Enabled {
+		ztfPrefix := config.LogCollection.ZtfOnboardWorkflowCollection.WorkflowIdPrefix
+		if ztfPrefix == "" {
+			ztfPrefix = "ztf-onboard-"
+		}
+		temporalOpts.SkipWorkflowPrefixes = []string{ztfPrefix}
+	}
+
 	// Initialize archiveTimestamp early so it's available for template replacement
 	config.archiveTimestamp = time.Now().Format("20060102_150405")
 
@@ -13630,6 +13908,12 @@ func main() {
 
 	// Log the selected operation mode
 	logger.Debug("Selected operation mode: %s", selectedMode)
+	if temporalModifiersUsed && !temporalWillRun {
+		logger.Warn("Temporal modifiers (--all-activities/--all-workflows/--workflow-*-date) ignored in %s mode", selectedMode)
+	}
+	if temporalWillRun {
+		logger.Debug("Temporal options: allActivities=%v allWorkflows=%v range=%s", temporalOpts.ForceAllActivities, temporalOpts.AllWorkflows, describeDateRange(temporalOpts.StartTime, temporalOpts.EndTime))
+	}
 
 	// Apply template replacement to JIRA email field
 	if config.Jira.Email != "" {
@@ -14240,20 +14524,20 @@ func main() {
 		}
 
 		// --temporal mode: collect only Temporal workflow + schedule data, nothing else.
-		// --temporal --all forces collecting ALL activities for every workflow, ignoring
-		// workflowActivitySets matching; without --all, workflowActivitySets from
-		// config.yaml is used exactly as in the normal collection pipeline.
+		// --all-activities (or the legacy --temporal --all) forces collecting ALL activities for
+		// every workflow, ignoring workflowActivitySets matching; without it, workflowActivitySets
+		// from config.yaml is used exactly as in the normal collection pipeline.
 		if selectedMode == "temporal" {
 			logger.Info("Running in temporal mode (Temporal workflow + schedule data only)...")
 
-			forceAllActivities := *modeAll
-			if forceAllActivities {
-				logger.Info("--all specified: collecting ALL activities for every workflow (ignoring workflowActivitySets)")
+			if temporalOpts.ForceAllActivities {
+				logger.Info("--all-activities: collecting ALL activities for every workflow (ignoring workflowActivitySets)")
 			}
 
 			twConfig := config.LogCollection.TemporalWorkflowCollection
 			twConfig.OwnerID = config.OwnerID
 			tsConfig := config.LogCollection.TemporalScheduleCollection
+			tsConfig.OwnerID = config.OwnerID
 			ztfConfig := config.LogCollection.ZtfOnboardWorkflowCollection
 			ztfConfig.OwnerID = config.OwnerID
 
@@ -14267,7 +14551,7 @@ func main() {
 			finalLogFileName := fmt.Sprintf("temporal_%s", config.archiveTimestamp)
 
 			if twConfig.Enabled {
-				if err := collectTemporalWorkflowInfo(awsClient, twConfig, forceAllActivities, config.Environment, config.Username, tempDir, finalLogFileName); err != nil {
+				if err := collectTemporalWorkflowInfo(awsClient, twConfig, temporalOpts, config.Environment, config.Username, tempDir, finalLogFileName); err != nil {
 					logger.Error("Temporal workflow collection failed: %v", err)
 				}
 			} else {
@@ -14283,7 +14567,7 @@ func main() {
 			}
 
 			if ztfConfig.Enabled {
-				if err := collectZtfOnboardWorkflows(awsClient, ztfConfig, twConfig.WorkflowActivitySets, forceAllActivities, tempDir, finalLogFileName); err != nil {
+				if err := collectZtfOnboardWorkflows(awsClient, ztfConfig, twConfig.WorkflowActivitySets, temporalOpts, tempDir, finalLogFileName); err != nil {
 					logger.Error("ZTF onboarding workflow collection failed: %v", err)
 				}
 			} else {
@@ -14426,7 +14710,11 @@ func main() {
 			// Wire the resolved ownerID into temporal workflow collection so it can
 			// filter workflows via: temporal workflow list --query 'OwnerId="<ownerID>"'
 			config.LogCollection.TemporalWorkflowCollection.OwnerID = config.OwnerID
+			config.LogCollection.TemporalScheduleCollection.OwnerID = config.OwnerID
 			config.LogCollection.ZtfOnboardWorkflowCollection.OwnerID = config.OwnerID
+			if temporalOpts.ForceAllActivities {
+				logger.Info("--all-activities: Temporal workflows will include ALL activities (ignoring workflowActivitySets)")
+			}
 
 			finalArchiveName, err = collectKubernetesLogs(awsClient, *logFileName, *userID, config.LogCollection.TempDir, config.LogCollection.CustomSources, config.LogCollection.UseTimestamp, config.LogCollection.TimestampFormat, config.Environment, config.Username, collectInfo, config.SystemInfo, timeBasedEnabled, timeDurationStr, config.Options.MaxSSHSessions, config.LogCollection.AutoDeleteTempDir, config.LogCollection.DefaultEP1Logs,
 				struct {
@@ -14443,7 +14731,7 @@ func main() {
 					KeyValueFilters:      config.LogCollection.MessageFilter.KeyValueFilters,
 					SpecificStrings:      config.LogCollection.MessageFilter.SpecificStrings,
 				},
-				config.LogCollection.TemporalWorkflowCollection, config.LogCollection.TemporalScheduleCollection, config.LogCollection.ZtfOnboardWorkflowCollection, config.LogCollection.PodFileCollection)
+				config.LogCollection.TemporalWorkflowCollection, config.LogCollection.TemporalScheduleCollection, config.LogCollection.ZtfOnboardWorkflowCollection, config.LogCollection.PodFileCollection, temporalOpts)
 			if err != nil {
 				logger.Error("Failed to collect logs: %v", err)
 				return

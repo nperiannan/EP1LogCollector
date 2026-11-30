@@ -207,3 +207,29 @@ func TestWorkflowKindLabelNewKinds(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildPrefixVisibilityQuery(t *testing.T) {
+	start := time.Date(2026, 11, 16, 0, 0, 0, 0, time.UTC)
+	end := time.Date(2026, 11, 17, 0, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name       string
+		prefix     string
+		start, end time.Time
+		want       string
+		ok         bool
+	}{
+		{"prefix only", "fetch-device-config-", time.Time{}, time.Time{}, `WorkflowId STARTS_WITH "fetch-device-config-"`, true},
+		{"prefix with date range", "ztf-onboard-", start, end,
+			`WorkflowId STARTS_WITH "ztf-onboard-" AND StartTime >= "2026-11-16T00:00:00Z" AND StartTime < "2026-11-17T00:00:00Z"`, true},
+		{"quote rejected", `cp-"x`, time.Time{}, time.Time{}, "", false},
+		{"space rejected", "cp reconcile", time.Time{}, time.Time{}, "", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := buildPrefixVisibilityQuery(tt.prefix, tt.start, tt.end)
+			if got != tt.want || ok != tt.ok {
+				t.Errorf("buildPrefixVisibilityQuery(%q) = %q, %v; want %q, %v", tt.prefix, got, ok, tt.want, tt.ok)
+			}
+		})
+	}
+}

@@ -129,6 +129,20 @@ func buildTemporalVisibilityQuery(ownerID string, start, end time.Time) string {
 	return strings.Join(clauses, " AND ")
 }
 
+// buildPrefixVisibilityQuery builds a query for one workflow kind, e.g.
+// WorkflowId STARTS_WITH "fetch-device-config-" AND StartTime >= "...". It returns false when the
+// prefix cannot be embedded safely, in which case callers fall back to a local prefix match.
+func buildPrefixVisibilityQuery(prefix string, start, end time.Time) (string, bool) {
+	if !isSafeVisibilityValue(prefix) {
+		return "", false
+	}
+	query := fmt.Sprintf(`WorkflowId STARTS_WITH "%s"`, prefix)
+	if dates := buildTemporalVisibilityQuery("", start, end); dates != "" {
+		query += " AND " + dates
+	}
+	return query, true
+}
+
 // temporalQueryFlag renders a visibility query as a CLI flag for a command that is wrapped in
 // sudo su - -c "...": inner double quotes must be backslash-escaped for the outer shell.
 // Callers only pass validated owner IDs and RFC3339 timestamps, so no other escaping is needed.

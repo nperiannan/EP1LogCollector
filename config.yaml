@@ -303,6 +303,9 @@ logCollection:
     # Workflow kinds that never contain workflowIdKeyword ("batch"), collected in their own
     # pass: the newest numberOfWorkflows of EACH kind, skipping anything already collected.
     # Each kind gets its own temporal_activity_status_report_additional_<kind>.txt.
+    # With an ownerID and fallbackToUnfilteredListing on, each kind is also listed with a
+    # WorkflowId STARTS_WITH query and matched on the owner token in the ID, because some runs
+    # (e.g. the FetchDeviceConfig prefetch) never get the OwnerId search attribute.
     # Remove this key to use these defaults; set to [] to turn the extra pass off.
     additionalWorkflowPrefixes:
       - "cp-reconcile-"
@@ -321,6 +324,7 @@ logCollection:
     # When the OwnerId query returns nothing (or fails), list without the owner query and keep
     # only workflows whose ID carries the ownerID ("-own<ownerID>-cust..."). If no listed ID
     # carries an owner token at all, the newest workflows are used with a loud warning.
+    # Also enables the per-kind ID-prefix listing for additionalWorkflowPrefixes (see above).
     fallbackToUnfilteredListing: true
 
     # Per-workflow-type activity lists. The key is matched against the start of the

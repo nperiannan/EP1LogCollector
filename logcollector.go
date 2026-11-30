@@ -3977,25 +3977,28 @@ func collectTemporalWorkflowInfo(awsClient *ssh.Client, temporalConfig TemporalW
 		if opts.AllWorkflows {
 			perPrefix = maxAllWorkflows
 		}
-		if ownerID != "" && !usedUnfilteredListing && temporalConfig.fallbackEnabled() {
-			for _, sel := range selectAdditionalWorkflowIDs(allIDs, prefixes, collected, perPrefix) {
-				if len(sel.IDs) > 0 {
-					continue
-				}
-				// Some kinds may not carry the OwnerId search attribute; match the owner from the ID instead.
+		if ownerID != "" && temporalConfig.fallbackEnabled() {
+			// Some runs of these kinds never get the OwnerId search attribute (e.g. the
+			// FetchDeviceConfig prefetch), even when other runs of the same kind do. List each kind
+			// by ID prefix and match the owner from the ID token, alongside the OwnerId listing.
+			kindIDs, kindListing, failed := listWorkflowKindsByPrefix(awsClient, adminPod, kubeNamespace, temporalNamespace, prefixes, ownerID, opts.StartTime, opts.EndTime)
+			writeFileToRemote(awsClient, fmt.Sprintf("%s/workflow_list_additional.txt", temporalOutputDir),
+				fmt.Sprintf("# Temporal Workflow List per additional workflow kind (owner matched from the workflow ID token)\n# Namespace: %s\n# Collected: %s\n# Owner: %s\n%s\n\n%s",
+					temporalNamespace, time.Now().Format("2006-01-02 15:04:05"), ownerID, strings.Repeat("-", 60), kindListing))
+			if failed && !usedUnfilteredListing {
 				ufIDs, err := fetchUnfiltered()
 				if err != nil {
 					logger.Warn("Unfiltered listing for additional workflow kinds failed: %v", err)
 				} else {
-					candidates = mergeWorkflowIDLists(filterIDsByOwner(ufIDs, ownerID), allIDs)
+					kindIDs = mergeWorkflowIDLists(kindIDs, filterIDsByOwner(ufIDs, ownerID))
 				}
 				writeFileToRemote(awsClient, fmt.Sprintf("%s/workflow_list_unfiltered.txt", temporalOutputDir),
 					fmt.Sprintf("# Temporal Workflow List (no OwnerId query; used to find additional workflow kinds by owner token)\n# Namespace: %s\n# Collected: %s\n# Owner matched from ID: %s\n# Query: %s\n%s%s\n\n%s",
 						temporalNamespace, time.Now().Format("2006-01-02 15:04:05"), ownerID,
 						orDash(buildTemporalVisibilityQuery("", opts.StartTime, opts.EndTime)),
 						listingStderrSection(unfilteredStderr), strings.Repeat("-", 60), unfilteredStdout))
-				break
 			}
+			candidates = mergeWorkflowIDLists(kindIDs, allIDs)
 		}
 		collected = collectAdditionalWorkflowKinds(awsClient, adminPod, kubeNamespace, temporalNamespace, candidates, prefixes, perPrefix, collected, temporalConfig.WorkflowActivitySets, opts.ForceAllActivities, temporalOutputDir)
 	}
@@ -4004,6 +4007,33 @@ func collectTemporalWorkflowInfo(awsClient *ssh.Client, temporalConfig TemporalW
 	logger.Info("Temporal data saved to remote directory: %s", temporalOutputDir)
 
 	return nil
+}
+
+// listWorkflowKindsByPrefix lists each workflow kind with its own WorkflowId STARTS_WITH query and
+// keeps the IDs whose owner token matches ownerID, newest-first within each kind. A separate query
+// per kind also stops one busy kind from crowding the others out. failed is true when any kind
+// could not be listed this way, so the caller can fall back to an unfiltered listing.
+func listWorkflowKindsByPrefix(awsClient *ssh.Client, adminPod, kubeNamespace, temporalNamespace string, prefixes []string, ownerID string, start, end time.Time) (ids []string, listing string, failed bool) {
+	var b strings.Builder
+	for _, prefix := range prefixes {
+		query, ok := buildPrefixVisibilityQuery(prefix, start, end)
+		if !ok {
+			logger.Warn("Workflow ID prefix %q contains characters not allowed in a visibility query; using the unfiltered listing for it", prefix)
+			failed = true
+			continue
+		}
+		out, stderr, err := listTemporalWorkflows(awsClient, adminPod, kubeNamespace, temporalNamespace, query)
+		fmt.Fprintf(&b, "# ---- Query: %s ----\n%s%s\n", query, listingStderrSection(stderr), out)
+		if err != nil {
+			logger.Warn("Listing '%s' workflows by ID prefix failed: %v%s", prefix, err, stderrSuffix(stderr))
+			failed = true
+			continue
+		}
+		matched := filterIDsByOwner(extractWorkflowIDs(out, prefix, "", math.MaxInt), ownerID)
+		logger.Debug("Prefix listing '%s': %d workflow(s) carry ownerID %s", prefix, len(matched), ownerID)
+		ids = append(ids, matched...)
+	}
+	return ids, b.String(), failed
 }
 
 // collectAdditionalWorkflowKinds collects, per prefix, the newest workflows of kinds that the main
@@ -4449,7 +4479,20 @@ func collectZtfOnboardWorkflows(awsClient *ssh.Client, ztfConfig ZtfOnboardWorkf
 	}
 
 	dateQuery := buildTemporalVisibilityQuery("", opts.StartTime, opts.EndTime)
-	listOutputStr, listStderr, err := listTemporalWorkflows(awsClient, adminPod, kubeNamespace, temporalNamespace, dateQuery)
+	listQuery := dateQuery
+	var listOutputStr, listStderr string
+	err = nil
+	if q, ok := buildPrefixVisibilityQuery(workflowIdPrefix, opts.StartTime, opts.EndTime); ok {
+		listQuery = q
+		listOutputStr, listStderr, err = listTemporalWorkflows(awsClient, adminPod, kubeNamespace, temporalNamespace, q)
+		if err != nil {
+			logger.Warn("Listing ZTF workflows by ID prefix failed: %v%s; retrying without the prefix query", err, stderrSuffix(listStderr))
+			listQuery = dateQuery
+		}
+	}
+	if listQuery == dateQuery {
+		listOutputStr, listStderr, err = listTemporalWorkflows(awsClient, adminPod, kubeNamespace, temporalNamespace, dateQuery)
+	}
 	if err != nil {
 		return fmt.Errorf("failed to list temporal workflows: %v%s", err, stderrSuffix(listStderr))
 	}
@@ -4514,8 +4557,8 @@ func collectZtfOnboardWorkflows(awsClient *ssh.Client, ztfConfig ZtfOnboardWorkf
 	}
 
 	writeFileToRemote(awsClient, fmt.Sprintf("%s/ztf_onboard_workflow_list.txt", temporalOutputDir),
-		fmt.Sprintf("# ZTF Onboarding Workflow List\n# Namespace: %s\n# Collected: %s\n# Prefix: %s\n# Filter: %s\n%s%s\n\n%s",
-			temporalNamespace, time.Now().Format("2006-01-02 15:04:05"), workflowIdPrefix, filterDescription,
+		fmt.Sprintf("# ZTF Onboarding Workflow List\n# Namespace: %s\n# Collected: %s\n# Prefix: %s\n# Filter: %s\n# Query: %s\n%s%s\n\n%s",
+			temporalNamespace, time.Now().Format("2006-01-02 15:04:05"), workflowIdPrefix, filterDescription, orDash(listQuery),
 			stderrNotes, strings.Repeat("-", 60), listOutputStr))
 
 	if len(selectedIDs) == 0 {

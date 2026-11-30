@@ -352,28 +352,17 @@ logCollection:
     #   UpdateDeviceSummaryIntent
     #   UpdateSiteSummariesForBatch
     workflowActivitySets:
-      # Full activity set confirmed via `temporal workflow show` on a real deploy-site batch
-      # workflow (2026-08-01) — was previously missing 8 of these 11, so several failure
-      # points (e.g. ComputeDeviceConfigurationConflict, PrepareDeviceRecipe) were silently
-      # never collected even though the shell script's "all activities" option showed them.
+      # deploy-site / deploy-device use ALL. A fixed list silently drops activities a newer
+      # PlatformServices release adds: the 11 names confirmed on 2026-08-01 miss 25.17's
+      # SetDeviceDeploymentError (runs on every device exit path), CheckDiscoveryReadiness,
+      # ClearDeviceConflictOnOffline, ComputeRollbackRecipe and
+      # ReconcileOldAndNewDeviceConfigurationConflict. Run scripts/temporal_drift_check.py
+      # against the platform repo before narrowing these back to named lists.
       deploy-site:
-        - ResetDeviceDeploymentSummary
-        - GetDeviceType
-        - BuildFeatureSchemaMap
-        - GetConfiguration
-        - ComputeDeviceConfigurationConflict
-        - PersistDeviceConfigurationConflict
-        - PrepareDeviceRecipe
-        - ProvisionConfiguration
-        - UpdateDeviceDeploymentStatus
-        - UpdateDeviceSummaryIntent
-        - UpdateSiteSummariesForBatch
+        - ALL
 
       deploy-device:
-        - GetConfiguration
-        - PrepareDeviceRecipe
-        - ProvisionConfiguration
-        - UpdateDeviceDeploymentStatus
+        - ALL
 
       ztf-onboard:
         - ALL

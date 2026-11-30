@@ -222,6 +222,7 @@ func (s *guiState) handleRun(w http.ResponseWriter, r *http.Request) {
 		LogLevel        string `json:"logLevel"`        // "DEBUG", "INFO", "WARN", "ERROR"
 		OutputDir       string `json:"outputDir"`       // custom output directory
 		JiraIssue       string `json:"jiraIssue"`       // JIRA issue ID
+		AllActivities   bool   `json:"allActivities"`   // --all-activities
 		BastionPassword string `json:"bastionPassword"` // bastion SSH password (passed via env var, not CLI)
 	}
 	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
@@ -269,6 +270,9 @@ func (s *guiState) handleRun(w http.ResponseWriter, r *http.Request) {
 	}
 	if payload.JiraIssue != "" {
 		args = append(args, "--jira", payload.JiraIssue)
+	}
+	if payload.AllActivities {
+		args = append(args, "--all-activities")
 	}
 
 	// Find our own executable
@@ -3134,6 +3138,10 @@ function renderRun() {
             <input id="f_runOutdir" placeholder="${esc(config.logs?.outputDir || 'Current directory')}">
             <div class="hint">Leave empty to use config.yaml: ${esc(config.logs?.outputDir || '(current directory)')}</div>
           </div>
+        <div class="field">
+            <label><input type="checkbox" id="f_runAllActivities">Collect ALL Temporal activities</label>
+            <div class="hint">Per-activity files for every activity of each collected workflow, ignoring workflowActivitySets (--all-activities). Combine with Collect All to get everything in one run.</div>
+          </div>
         </div>
       </div>
     </div>
@@ -3217,6 +3225,7 @@ async function startRun() {
     logLevel: val('f_runLogLevel'),
     outputDir: val('f_runOutdir'),
     jiraIssue: val('f_runJira'),
+    allActivities: !!document.getElementById('f_runAllActivities')?.checked,
     bastionPassword: val('f_runPassword'),
   };
   try {

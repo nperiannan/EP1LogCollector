@@ -561,16 +561,24 @@ Automatic error detection and severity classification across collected logs. Gen
     # Each activity gets its own {Activity}_input.txt / {Activity}_output.txt / {Activity}_status.txt file.
     workflowActivitySets:
       deploy-site:
-        - GetConfiguration
-        - ProvisionConfiguration
-        - UpdateSiteSummariesForBatch
-      deploy-device:
-        - GetConfiguration
-        - ProvisionConfiguration
-        - UpdateDeviceDeploymentStatus
-      cp-reconcile:
         - ALL                                # "ALL" = every activity discovered in the history
+      deploy-device:
+        - ALL
+      cp-reconcile:
+        - ALL
+      # A named list collects only those activities, e.g.:
+      # deploy-device:
+      #   - GetConfiguration
+      #   - ProvisionConfiguration
 ```
+
+The shipped config uses `ALL` for every kind, because a fixed list silently drops activities that a newer PlatformServices release adds. After each platform upgrade, check the Temporal settings against the platform source:
+
+```bash
+python3 scripts/temporal_drift_check.py <path-to-xcloud-platform-services>   # exit 1 = drift
+```
+
+It reports workflow ID kinds that no collector setting lists, and activity names in `config.yaml` that the Configuration service no longer registers or invokes.
 
 **Workflow ID formats.** PlatformServices 25.16 moved every workflow and schedule ID to one grammar,
 `<kind>-<subject>-[<timestamp>-]own<ownerID>-cust<customerID>[-<suffix>]`. Both it and the older format are understood:
@@ -603,7 +611,7 @@ The owner is matched on the labelled `-own<ownerID>-cust<customerID>` token, so 
 | `--all-workflows` | Ignore `workflowIdKeyword` and `numberOfWorkflows`; collect every matching workflow (owner/date filters still apply), up to 200 per pass |
 | `--workflow-start-date`, `--workflow-end-date` | Override `startDate`/`endDate` for one run |
 
-These combine with `--all`, `--logs-only`, `--temporal` and config mode, e.g. `--all --all-activities` collects everything **and** every Temporal activity in a single run.
+These combine with `--all`, `--logs-only`, `--temporal` and config mode, e.g. `--all --all-activities` collects everything **and** every Temporal activity in a single run. In the GUI, tick **Collect ALL Temporal activities** on the Run page.
 
 ### Temporal Schedules
 

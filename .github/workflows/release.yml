@@ -120,7 +120,8 @@ jobs:
           $lines = Get-ChildItem release -File | Sort-Object Name | ForEach-Object {
             "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name
           }
-          Set-Content -Path release/SHA256SUMS.txt -Value $lines -Encoding ascii
+          # LF line endings so `sha256sum -c` / `shasum -a 256 -c` work on Linux and macOS.
+          [System.IO.File]::WriteAllText("$PWD/release/SHA256SUMS.txt", (($lines -join "`n") + "`n"))
           Get-Content release/SHA256SUMS.txt
 
       - name: Publish GitHub release

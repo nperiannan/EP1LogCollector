@@ -4569,13 +4569,14 @@ func collectZtfOnboardWorkflows(awsClient *ssh.Client, ztfConfig ZtfOnboardWorkf
 
 	dateQuery := buildTemporalVisibilityQuery("", opts.StartTime, opts.EndTime)
 	listQuery := dateQuery
-	var listOutputStr, listStderr string
+	var listOutputStr, listStderr, prefixQueryStderr string
 	err = nil
 	if q, ok := buildPrefixVisibilityQuery(workflowIdPrefix, opts.StartTime, opts.EndTime); ok {
 		listQuery = q
 		listOutputStr, listStderr, err = listTemporalWorkflows(awsClient, adminPod, kubeNamespace, temporalNamespace, q)
 		if err != nil {
 			logger.Warn("Listing ZTF workflows by ID prefix failed: %v%s; retrying without the prefix query", err, stderrSuffix(listStderr))
+			prefixQueryStderr = fmt.Sprintf("query %s failed: %v\n%s", q, err, listStderr)
 			listQuery = dateQuery
 		}
 	}
@@ -4585,7 +4586,7 @@ func collectZtfOnboardWorkflows(awsClient *ssh.Client, ztfConfig ZtfOnboardWorkf
 	if err != nil {
 		return fmt.Errorf("failed to list temporal workflows: %v%s", err, stderrSuffix(listStderr))
 	}
-	stderrNotes := listingStderrSection(listStderr)
+	stderrNotes := listingStderrSection(prefixQueryStderr) + listingStderrSection(listStderr)
 
 	// Extract all workflow IDs matching the ztf-onboard prefix first (no count cutoff yet —
 	// the cutoff/serial filtering below decides the final set).

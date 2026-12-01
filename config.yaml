@@ -8,7 +8,7 @@
 # ┌─────────────────────────────────────────────────────────────────────────┐
 # │  ESSENTIALS - Change these values                                       │
 # └─────────────────────────────────────────────────────────────────────────┘
-configVersion: "2.8.3"  # LogCollector release this config was written/tested against (see appVersion in logcollector.go). Informational only - not validated at runtime.
+configVersion: "2.8.4"  # LogCollector release this config was written/tested against (see appVersion in logcollector.go). Informational only - not validated at runtime.
 username: nperiannan  # Enter your corp username (e.g. "nperiannan") ( Mandatory )
 environment: dl2r1                              # Target environment (e.g. dl2r1, g2r1, ws3r1, etc.) ( Mandatory )
 env_login_id: "{username}@extremenetworks.com"  # XIQ login email — auto-resolves ownerID from accountdb (overrides static ownerID)

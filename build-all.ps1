@@ -1,5 +1,5 @@
 # build-all.ps1 - Build logcollector for all platforms
-# Usage: .\build-all.ps1 [-Version "2.8.3"] [-BuildNumber 73]
+# Usage: .\build-all.ps1 [-Version "2.8.4"] [-BuildNumber 74]
 #
 # Without -BuildNumber the build number in build_number.txt is incremented (local builds).
 # With -BuildNumber that exact number is used and written back (release CI builds).
@@ -8,7 +8,7 @@
 # UTF-8 glyphs such as a check mark turn into smart quotes and break parsing.
 
 param(
-    [string]$Version = "2.8.3",
+    [string]$Version = "2.8.4",
     [int]$BuildNumber = 0
 )
 

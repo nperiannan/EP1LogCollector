@@ -1153,7 +1153,7 @@ C:\Logs\20260220_143500\
 Release binaries are built by [.github/workflows/release.yml](.github/workflows/release.yml) on a Windows runner, so the Windows `.exe` always gets its version resource and manifest (see `generate-winres.ps1`). To cut a release:
 
 1. Bump `appVersion` in `logcollector.go`, the default `-Version` in the build scripts, `build_number.txt`, and optionally add `.github/release-notes/v<version>.md` (first line = title).
-2. Commit, then push a tag: `git tag v2.8.3 && git push origin v2.8.3`.
+2. Commit, then push a tag: `git tag v2.8.4 && git push origin v2.8.4`.
 
 The workflow checks the tag against `appVersion`, checks the PowerShell scripts parse under Windows PowerShell 5.1, runs `go vet`/`go test`, runs `build-all.ps1 -Version <tag> -BuildNumber <build_number.txt>`, verifies the `.exe` FileVersion, and publishes the binaries, `config.yaml` and `SHA256SUMS.txt` as a GitHub release. To rebuild an existing tag, run the workflow manually (Actions > Release > Run workflow).
 
@@ -1225,7 +1225,7 @@ The scripts are kept ASCII-only so they also run under Windows PowerShell 5.1.
 ```powershell
 .\build-all.ps1                                   # Uses default version from script
 .\build-all.ps1 -Version "1.4.0"                  # Override version
-.\build-all.ps1 -Version "2.8.3" -BuildNumber 73  # Exact build number (what CI does)
+.\build-all.ps1 -Version "2.8.4" -BuildNumber 74  # Exact build number (what CI does)
 ```
 
 ### Troubleshooting Build Errors

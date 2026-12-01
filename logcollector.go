@@ -41,7 +41,7 @@ import (
 
 // Build-time version information injected via -ldflags
 var (
-	appVersion  = "2.8.3"   // Semantic version (set via -ldflags)
+	appVersion  = "2.8.4"   // Semantic version (set via -ldflags)
 	buildNumber = "dev"     // Auto-incrementing build number (set via -ldflags)
 	buildDate   = "unknown" // Build timestamp (set via -ldflags)
 )

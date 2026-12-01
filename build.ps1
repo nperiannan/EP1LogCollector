@@ -5,7 +5,7 @@
 # version, build number, and build date via Go's -ldflags.
 
 param(
-    [string]$Version = "2.8.3",
+    [string]$Version = "2.8.4",
     [string]$Output = "logcollector.exe"
 )
 
